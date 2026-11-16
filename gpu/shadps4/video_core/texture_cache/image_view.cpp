@@ -90,11 +90,14 @@ ImageViewInfo::ImageViewInfo(const AmdGpu::DepthBuffer& depth_buffer, AmdGpu::De
     type = range.extent.layers > 1 ? AmdGpu::ImageType::Color2DArray : AmdGpu::ImageType::Color2D;
 }
 
-// The module's load address, for return addresses as offsets: the PE image base, or on Linux the ELF header the
-// linker places at the start of libbbgpu.so.
+// The module's load address, for return addresses as offsets: the PE image base, on macOS the Mach-O
+// header of the image, or on Linux the ELF header the linker places at the start of libbbgpu.so.
 #ifdef _WIN32
 extern "C" char __ImageBase;
 #define BB_MODULE_BASE (&__ImageBase)
+#elif defined(__APPLE__)
+extern "C" char __dso_handle;
+#define BB_MODULE_BASE (&__dso_handle)
 #else
 extern "C" char __ehdr_start;
 #define BB_MODULE_BASE (&__ehdr_start)

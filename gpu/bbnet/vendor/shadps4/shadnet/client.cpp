@@ -654,7 +654,7 @@ bool ShadNetClient::RecvN(u8* buf, u32 n) {
                 FD_ZERO(&rfds);
                 FD_SET(sock, &rfds);
                 const long wait_ms = m_connected ? 250 : static_cast<long>(SHAD_CONNECT_TIMEOUT_MS);
-                struct timeval tv{wait_ms / 1000, (wait_ms % 1000) * 1000};
+                struct timeval tv{static_cast<decltype(tv.tv_sec)>(wait_ms / 1000), static_cast<decltype(tv.tv_usec)>((wait_ms % 1000) * 1000)};
                 const int ready = ::select(static_cast<int>(sock) + 1, &rfds, nullptr, nullptr, &tv);
                 if (ready < 0 || (ready == 0 && !m_connected)) {
                     m_last_recv_result = -1;

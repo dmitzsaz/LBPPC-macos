@@ -291,6 +291,21 @@ std::string GetCurrentThreadName() {
 #endif
 }
 
+#ifdef __APPLE__
+void GetCurrentThreadCpuTimes(u64* user_us, u64* kernel_us) {
+    thread_basic_info_data_t info{};
+    mach_msg_type_number_t count = THREAD_BASIC_INFO_COUNT;
+    const mach_port_t self = mach_thread_self();
+    const kern_return_t kr = thread_info(self, THREAD_BASIC_INFO, reinterpret_cast<thread_info_t>(&info), &count);
+    mach_port_deallocate(mach_task_self(), self);
+    if (kr != KERN_SUCCESS) {
+        *user_us = *kernel_us = 0;
+        return;
+    }
+    *user_us = u64(info.user_time.seconds) * 1000000 + u64(info.user_time.microseconds);
+    *kernel_us = u64(info.system_time.seconds) * 1000000 + u64(info.system_time.microseconds);
+}
+#endif
 #ifdef _WIN32
 void GetCurrentThreadCpuTimes(u64* user_us, u64* kernel_us) {
     FILETIME created, exited, kernel, user;

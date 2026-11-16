@@ -914,10 +914,89 @@ typedef struct {
 } FiberInfo;
 struct HostFiber {
     GuestFiber *guest;
-    void *native;      /* the Win32 fiber */
-    void *return_to;   /* the thread's own fiber that ran it, for sceFiberReturnToThread */
+    void *native;      /* the Win32 fiber; elsewhere its saved stack pointer (bb_fiber_switch) */
+    void *return_to;   /* the thread's own fiber that ran it, for sceFiberReturnToThread (its stack pointer) */
     uint64_t arg_on_run, arg_on_return;
+    unsigned char *stack; /* POSIX hosts: the fiber's stack and its size, given back at sceFiberFinalize */
+    uint64_t stack_size;
 };
+#ifndef _WIN32
+/* lbppc: fibers on POSIX hosts. bb_fiber_switch(save, to) saves the callee-saved registers, MXCSR and
+ * the x87 control word on the current stack, stores its stack pointer in *save and resumes the context
+ * whose stack pointer is `to` (as Win32 fibers with FIBER_FLAG_FLOAT_SWITCH do). A new fiber's stack is
+ * laid out to resume in bb_fiber_entry, which calls fiber_start(host) (r13 and r12). */
+#ifdef __APPLE__
+#define FIBER_SYMBOL(name) "_" #name
+#else
+#define FIBER_SYMBOL(name) #name
+#endif
+void bb_fiber_switch(void **save, void *to);
+void bb_fiber_entry(void);
+__asm__(".text\n"
+        ".globl " FIBER_SYMBOL(bb_fiber_switch) "\n" FIBER_SYMBOL(bb_fiber_switch) ":\n"
+        " push %rbp\n push %rbx\n push %r12\n push %r13\n push %r14\n push %r15\n"
+        " sub $8,%rsp\n stmxcsr (%rsp)\n fnstcw 4(%rsp)\n"
+        " mov %rsp,(%rdi)\n mov %rsi,%rsp\n"
+        " ldmxcsr (%rsp)\n fldcw 4(%rsp)\n add $8,%rsp\n"
+        " pop %r15\n pop %r14\n pop %r13\n pop %r12\n pop %rbx\n pop %rbp\n ret\n"
+        ".globl " FIBER_SYMBOL(bb_fiber_entry) "\n" FIBER_SYMBOL(bb_fiber_entry) ":\n"
+        " mov %r12,%rdi\n and $-16,%rsp\n call *%r13\n ud2\n");
+static void fiber_start(HostFiber *f);
+/* The stack of a new fiber, ready for bb_fiber_switch to resume into bb_fiber_entry. */
+/* Stacks of finalized fibers, taken again by size. LBP3 makes and finalizes fibers all the time (one per
+ * NPC script, "NpcFibre"): a new mapping for each used up all of low memory in a few minutes (runtime_low_map
+ * never gives addresses back), sceFiberInitialize then failed and the game waited for those fibers forever. */
+static pthread_mutex_t fiber_stack_lock=PTHREAD_MUTEX_INITIALIZER;
+static struct { unsigned char *stack; uint64_t size; } fiber_free_stacks[1024];
+static unsigned fiber_free_count;
+static void fiber_stack_release(HostFiber *host) {
+    if (!host->stack) return;
+    pthread_mutex_lock(&fiber_stack_lock);
+    if (fiber_free_count<sizeof(fiber_free_stacks)/sizeof(*fiber_free_stacks)) {
+        fiber_free_stacks[fiber_free_count].stack=host->stack;
+        fiber_free_stacks[fiber_free_count++].size=host->stack_size;
+    } /* else: kept mapped (a leak of address space only; never seen with 1024 free at once) */
+    pthread_mutex_unlock(&fiber_stack_lock);
+    host->stack=NULL;
+}
+static void *fiber_stack(HostFiber *host, uint64_t size) {
+    size=(size+65535)&~(uint64_t)65535;
+    unsigned char *stack=NULL;
+    pthread_mutex_lock(&fiber_stack_lock);
+    for (unsigned i=fiber_free_count;i-->0;)
+        if (fiber_free_stacks[i].size==size) {
+            stack=fiber_free_stacks[i].stack;
+            fiber_free_stacks[i]=fiber_free_stacks[--fiber_free_count];
+            break;
+        }
+    pthread_mutex_unlock(&fiber_stack_lock);
+    if (!stack) stack=runtime_low_map(size,PROT_READ|PROT_WRITE); /* below 1 TiB, like thread stacks */
+    if (!stack) {
+        static int said;
+        if (!said++) fputs("Runtime: no low memory left for a fiber's stack\n",stderr);
+        return NULL;
+    }
+    host->stack=stack; host->stack_size=size;
+    uint64_t *sp=(uint64_t *)(((uintptr_t)stack+size)&~(uintptr_t)15);
+    uint32_t mxcsr; uint16_t fcw;
+    __asm__ volatile("stmxcsr %0\n fnstcw %1" : "=m"(mxcsr), "=m"(fcw));
+    *--sp=(uint64_t)(uintptr_t)bb_fiber_entry;       /* ret */
+    *--sp=0;                                          /* rbp */
+    *--sp=0;                                          /* rbx */
+    *--sp=(uint64_t)(uintptr_t)host;                  /* r12: the argument */
+    *--sp=(uint64_t)(uintptr_t)fiber_start;           /* r13: the function */
+    *--sp=0;                                          /* r14 */
+    *--sp=0;                                          /* r15 */
+    *--sp=(uint64_t)mxcsr|((uint64_t)fcw<<32);        /* MXCSR, x87 control word */
+    return sp;
+}
+static void fiber_start(HostFiber *f) {
+    f->guest->entry(f->guest->arg_on_initialize,f->arg_on_run);
+    fprintf(stderr,"STOP: fiber '%s' returned from its entry function\n",f->guest->name);
+    fflush(stderr);
+    _Exit(23);
+}
+#endif
 static __thread HostFiber *current_fiber;
 static int fiber_valid(const GuestFiber *f) {
     return f->magic_start==FIBER_SIGNATURE0 && f->magic_end==FIBER_SIGNATURE1 && f->host;
@@ -966,9 +1045,25 @@ static ABI int32_t fiber_init(GuestFiber *fiber,const char *name,FiberEntry entr
     fiber->context_end=addr_context ? (uint8_t *)addr_context+size_context : NULL;
     return ORBIS_OK;
 #else
-    (void)arg_on_initialize;
-    fputs("STOP: fibers are implemented on Windows only\n",stderr);
-    exit(21);
+    HostFiber *host=calloc(1,sizeof(*host));
+    if (!host) return FIBER_RANGE;
+    host->guest=fiber;
+    /* The game's context size plus room for host code (the runtime, the GPU layer). */
+    host->native=fiber_stack(host,size_context+2*1024*1024);
+    if (!host->native) { free(host); return FIBER_RANGE; }
+    memset(fiber,0,sizeof(*fiber));
+    fiber->magic_start=FIBER_SIGNATURE0;
+    fiber->magic_end=FIBER_SIGNATURE1;
+    fiber->state=FIBER_IDLE;
+    fiber->entry=entry;
+    fiber->arg_on_initialize=arg_on_initialize;
+    fiber->addr_context=addr_context;
+    fiber->size_context=size_context;
+    snprintf(fiber->name,sizeof(fiber->name),"%s",name);
+    fiber->host=host;
+    fiber->context_start=addr_context;
+    fiber->context_end=addr_context ? (uint8_t *)addr_context+size_context : NULL;
+    return ORBIS_OK;
 #endif
 }
 static ABI int32_t fiber_finalize(GuestFiber *fiber) {
@@ -978,6 +1073,8 @@ static ABI int32_t fiber_finalize(GuestFiber *fiber) {
     if (fiber->state!=FIBER_IDLE) return FIBER_STATE;
 #ifdef _WIN32
     DeleteFiber(fiber->host->native);
+#else
+    fiber_stack_release(fiber->host);
 #endif
     free(fiber->host);
     fiber->host=NULL;
@@ -1007,8 +1104,16 @@ static ABI int32_t fiber_run(GuestFiber *fiber,uint64_t arg_on_run_to,uint64_t *
     if (arg_on_return) *arg_on_return=f->arg_on_return;
     return ORBIS_OK;
 #else
-    (void)arg_on_run_to; (void)arg_on_return;
-    return FIBER_PERMISSION;
+    HostFiber *f=fiber->host;
+    f->arg_on_run=arg_on_run_to;
+    fiber->state=FIBER_RUN;
+    current_fiber=f;
+    bb_fiber_switch(&f->return_to,f->native);
+    /* Back from sceFiberReturnToThread. */
+    current_fiber=NULL;
+    fiber->state=FIBER_IDLE;
+    if (arg_on_return) *arg_on_return=f->arg_on_return;
+    return ORBIS_OK;
 #endif
 }
 /* From a fiber: back to the thread that ran it; returns when a thread runs the fiber again. */
@@ -1022,8 +1127,11 @@ static ABI int32_t fiber_return_to_thread(uint64_t arg_on_return,uint64_t *arg_o
     if (arg_on_run) *arg_on_run=f->arg_on_run;
     return ORBIS_OK;
 #else
-    (void)arg_on_return; (void)arg_on_run;
-    return FIBER_PERMISSION;
+    f->arg_on_return=arg_on_return;
+    bb_fiber_switch(&f->native,f->return_to);
+    /* Run again (fiber_run set current_fiber and the argument on that thread). */
+    if (arg_on_run) *arg_on_run=f->arg_on_run;
+    return ORBIS_OK;
 #endif
 }
 static ABI int32_t fiber_get_self(GuestFiber **fiber) {

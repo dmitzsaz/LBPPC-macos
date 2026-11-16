@@ -38,7 +38,11 @@ static uint64_t pool_size_bytes(void) {
 #define POOL_SIZE pool_size_bytes()
 #define FLEXIBLE_SIZE (UINT64_C(448) * 1024 * 1024)
 #define PAGE UINT64_C(16384)
+#ifdef __APPLE__
+#define USER_MIN BB_MAC_USER_MIN
+#else
 #define USER_MIN UINT64_C(0x1000000000)
+#endif
 #define USER_MAX UINT64_C(0xfc00000000)
 #define LIMIT 4096
 #define INVALID ((int32_t)UINT32_C(0x80020016))
@@ -340,6 +344,38 @@ static int pool(void) {
     backing_base=MapViewOfFile3(section,GetCurrentProcess(),NULL,0,bytes,0,PAGE_READWRITE,NULL,0);
     return backing_base ? 0 : -1;
 }
+#elif defined(__APPLE__)
+/* Direct memory occupies [0,POOL_SIZE) of a POSIX shared memory object (unlinked at once: the memfd's part),
+ * flexible memory [POOL_SIZE,+FLEX_SPAN). */
+static int pool(void) {
+    if (pool_fd>=0) return 0;
+    char name[64];
+    snprintf(name,sizeof(name),"/lbppc-guest-%d",(int)getpid());
+    shm_unlink(name);
+    pool_fd=shm_open(name,O_RDWR|O_CREAT|O_EXCL,0600);
+    if (pool_fd<0) return -1;
+    shm_unlink(name);
+    fcntl(pool_fd,F_SETFD,FD_CLOEXEC);
+    if (ftruncate(pool_fd,(off_t)(POOL_SIZE+FLEX_SPAN))) return -1;
+    void *view=mmap(NULL,POOL_SIZE+FLEX_SPAN,PROT_READ|PROT_WRITE,MAP_SHARED,pool_fd,0);
+    if (view==MAP_FAILED) return -1;
+    backing_base=view;
+    return 0;
+}
+void runtime_memory_reserve(void) {}
+static int host_map(uintptr_t address, uint64_t size, int prot, int reserved, uint64_t phys) {
+    void *mapped = !reserved
+        ? mmap((void *)address,size,prot,MAP_SHARED|MAP_FIXED,pool_fd,(off_t)phys)
+        : mmap((void *)address,size,PROT_NONE,MAP_PRIVATE|MAP_ANON|MAP_FIXED,-1,0);
+    return mapped==MAP_FAILED ? -1 : 0;
+}
+/* The range stays reserved (inaccessible) rather than free: host allocations must not move in. */
+static int host_unmap(uintptr_t address, uint64_t size) {
+    return mmap((void *)address,size,PROT_NONE,MAP_PRIVATE|MAP_ANON|MAP_FIXED,-1,0)==MAP_FAILED ? -1 : 0;
+}
+static int host_protect(uintptr_t address, uint64_t size, int prot) { return mprotect((void *)address,size,prot); }
+/* Released pages read as zero when reused (shared memory objects cannot punch holes). */
+static void host_discard(uint64_t phys, uint64_t size) { memset(backing_base+phys,0,size); }
 #else
 /* Direct memory occupies [0,POOL_SIZE) of the memfd, flexible memory [POOL_SIZE,+FLEX_SPAN). */
 static int pool(void) {
@@ -765,7 +801,11 @@ uintptr_t runtime_memory_resolve(const char *name) {
 }
 /* Host-owned memory the guest can see (image, stacks, trampolines) lives in
  * [LOW_MIN, USER_MIN): PS4 code packs pointers into 40-bit fields. */
+#ifdef __APPLE__
+#define LOW_MIN UINT64_C(0x0400000000) /* 0x800000000 is where Rosetta keeps its translations */
+#else
 #define LOW_MIN UINT64_C(0x0800000000)
+#endif
 static uintptr_t low_next=LOW_MIN;
 void *runtime_low_map(size_t size, int prot) {
     size=align_up(size,PAGE);
@@ -786,6 +826,19 @@ void *runtime_low_map(size_t size, int prot) {
     }
     write_unlock();
     return p;
+#elif defined(__APPLE__)
+    /* Inside the executable's reserved low segment the next range is ours: mapped over with MAP_FIXED.
+       Elsewhere (LBPPC_LOW_BASE outside it) only where nothing is mapped yet. */
+    void *p=MAP_FAILED;
+    while (low_next+size<=BB_MAC_LOW_END) {
+        const int ours=low_next>=BB_MAC_LOW_MIN;
+        p=mmap((void *)low_next,size,prot,MAP_PRIVATE|MAP_ANON|(ours ? MAP_FIXED : 0),-1,0);
+        if (p!=MAP_FAILED && p!=(void *)low_next) { munmap(p,size); p=MAP_FAILED; }
+        low_next+=size+PAGE; /* unmapped gap catches overruns */
+        if (p!=MAP_FAILED) break;
+    }
+    write_unlock();
+    return p==MAP_FAILED ? NULL : p;
 #else
     void *p=MAP_FAILED;
     while (low_next+size<=USER_MIN) {
@@ -883,6 +936,36 @@ void runtime_memory_read_backing(uintptr_t address, void *data, uint64_t size) {
         at+=n;
     }
     read_unlock();
+}
+/* lbppc: GPUs without sparse buffers (Apple's, through KosmicKrisp) import the whole backing view and
+ * reach guest memory through it: the view, and where a guest range lies in it. */
+void *runtime_memory_backing_view(uint64_t *size) {
+    write_lock();
+    const int ok=pool()==0;
+    write_unlock();
+    if (!ok) return NULL;
+    *size=POOL_SIZE+FLEX_SPAN;
+    return backing_base;
+}
+/* 1 with the range's offset in the backing view when [address, +size) is mapped and contiguous there
+ * (one mapping, or adjacent mappings whose backing follows on); 0 otherwise. */
+int runtime_memory_backing_offset(uintptr_t address, uint64_t size, uint64_t *offset) {
+    if (!size) return 0;
+    read_lock();
+    size_t i=vma_index(address);
+    int ok=i<vma_count && vmas[i].start<=address && vmas[i].kind!=KIND_RESERVED;
+    if (ok) {
+        const uint64_t phys=vmas[i].phys+(address-vmas[i].start);
+        uintptr_t covered=vmas[i].end;
+        for (size_t j=i+1; ok && covered<address+size; ++j) {
+            ok=j<vma_count && vmas[j].start==covered && vmas[j].kind!=KIND_RESERVED &&
+               vmas[j].phys==phys+(covered-address);
+            if (ok) covered=vmas[j].end;
+        }
+        if (ok) *offset=phys;
+    }
+    read_unlock();
+    return ok;
 }
 /* Per-thread cache of recently found regions for the GPU's per-draw queries:
  * entries hold for as long as the table generation they were read at. */

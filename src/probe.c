@@ -25,18 +25,42 @@
 #include <x86intrin.h>
 #else
 #include <sys/mman.h>
+#ifdef __APPLE__
+#include <mach/mach.h>
+#include <mach-o/dyld.h>
+#undef round_page
+#undef trunc_page
+#else
 #include <malloc.h>
+#endif
 #include <unistd.h>
 #include <signal.h>
+#ifdef __APPLE__
+#include <sys/ucontext.h>
+#else
 #include <ucontext.h>
+#endif
 #include <fcntl.h>
 #include <dlfcn.h>
 #include <execinfo.h>
+#ifndef __APPLE__
 #include <sys/syscall.h>
+#endif
 #include <sys/uio.h>
 #include "compat_posix.h"
 #endif
 
+#ifndef _WIN32
+#ifdef __APPLE__
+#define UC_RIP(uc) ((uc)->uc_mcontext->__ss.__rip)
+#define UC_RBP(uc) ((uc)->uc_mcontext->__ss.__rbp)
+#define UC_RDI(uc) ((uc)->uc_mcontext->__ss.__rdi)
+#else
+#define UC_RIP(uc) ((uc)->uc_mcontext.gregs[REG_RIP])
+#define UC_RBP(uc) ((uc)->uc_mcontext.gregs[REG_RBP])
+#define UC_RDI(uc) ((uc)->uc_mcontext.gregs[REG_RDI])
+#endif
+#endif
 typedef struct { uint64_t address, size, flags; } Segment;
 typedef struct { uint64_t target, kind, value, addend; } Reloc;
 static char (*names)[128];
@@ -2418,7 +2442,12 @@ static ABI __attribute__((noreturn)) void unresolved(uint32_t id, uintptr_t argu
 #ifndef _WIN32
 /* enter_on_stack(entry, arg0, arg1, stack_top): call entry(arg0,arg1) on a new stack. */
 void enter_on_stack(void *entry, void *arg0, void *arg1, void *top);
-__asm__(".text\n.globl enter_on_stack\nenter_on_stack:\n"
+#ifdef __APPLE__
+#define BB_ASM_SYMBOL(name) "_" #name
+#else
+#define BB_ASM_SYMBOL(name) #name
+#endif
+__asm__(".text\n.globl " BB_ASM_SYMBOL(enter_on_stack) "\n" BB_ASM_SYMBOL(enter_on_stack) ":\n"
         " push %rbp\n mov %rsp,%rbp\n and $-16,%rcx\n mov %rcx,%rsp\n"
         " mov %rdi,%rax\n mov %rsi,%rdi\n mov %rdx,%rsi\n call *%rax\n"
         " mov %rbp,%rsp\n pop %rbp\n ret\n");
@@ -2874,8 +2903,11 @@ static LONG CALLBACK vectored_fault(EXCEPTION_POINTERS *info) {
     return EXCEPTION_CONTINUE_SEARCH;
 }
 static LONG WINAPI unhandled_fault(EXCEPTION_POINTERS *info) { return fatal_exception(info); }
+#endif
+#if defined(_WIN32) || defined(__APPLE__)
 /* Guest code reads its TCB with `mov rax, gs:[0]` (link_*.py rewrote fs:[0]); on Windows
- * the displacement becomes the TEB TLS slot that holds the guest TCB (runtime_thread.c). */
+ * the displacement becomes the TEB TLS slot that holds the guest TCB, on macOS the pthread
+ * key's slot of the TSD array GS points at (runtime_thread.c). */
 uint32_t runtime_thread_tcb_offset(void);
 static uint64_t patch_tcb_loads(const Segment *segments, uint64_t count) {
     static const unsigned char load[]={0x65,0x48,0x8b,0x04,0x25,0,0,0,0};
@@ -2893,7 +2925,12 @@ static uint64_t patch_tcb_loads(const Segment *segments, uint64_t count) {
 #ifndef _WIN32
 static void fault(int sig, siginfo_t *info, void *context) {
     /* GPU page tracking (write-protected guest pages) is resolved first. */
+#ifdef __APPLE__
+    /* Darwin reports a write to a protected page as SIGBUS. */
+    if (gpu_enabled && (sig == SIGSEGV || sig == SIGBUS) && bbgpu_handle_fault(context, info->si_addr)) return;
+#else
     if (gpu_enabled && sig == SIGSEGV && bbgpu_handle_fault(context, info->si_addr)) return;
+#endif
     /* A speculative guest memory read (runtime_memory.c) failed: resume its recovery point. */
     if ((sig == SIGSEGV || sig == SIGBUS) && runtime_fault_recover) {
         sigjmp_buf *recover = runtime_fault_recover;
@@ -2906,7 +2943,7 @@ static void fault(int sig, siginfo_t *info, void *context) {
     }
     /* The process is terminating: dladdr/snprintf are acceptable here. */
     ucontext_t *uc = context;
-    uintptr_t rip = (uintptr_t)uc->uc_mcontext.gregs[REG_RIP];
+    uintptr_t rip = (uintptr_t)UC_RIP(uc);
     char line[512];
     Dl_info where;
     if (rip - (uintptr_t)image < 0x10000000)
@@ -2918,6 +2955,36 @@ static void fault(int sig, siginfo_t *info, void *context) {
     else
         snprintf(line, sizeof(line), "Fault (signal %d) at RIP %p, address %p\n", sig, (void *)rip, info->si_addr);
     { ssize_t written_=write(2, line, strlen(line)); (void)written_; }
+#ifdef __APPLE__
+    {
+        /* lbppc (macOS): the registers, the guest call chain (rbp frames and return addresses found on
+           the stack) and the memory the registers point at: what a report needs to tell a null object
+           from overwritten memory. Reads go through compat_safe_read: bad pointers cannot fault. */
+        const __typeof__(uc->uc_mcontext->__ss) *r=&uc->uc_mcontext->__ss;
+        const uint64_t regs[16]={r->__rax,r->__rbx,r->__rcx,r->__rdx,r->__rsi,r->__rdi,r->__rbp,r->__rsp,
+                                 r->__r8,r->__r9,r->__r10,r->__r11,r->__r12,r->__r13,r->__r14,r->__r15};
+        static const char *names[16]={"rax","rbx","rcx","rdx","rsi","rdi","rbp","rsp","r8","r9","r10","r11","r12","r13","r14","r15"};
+        int n=0;
+        for (int i=0;i<16;++i) {
+            n+=snprintf(line+n,sizeof(line)-n,"%s%s=%llx",i%4 ? " " : "  ",names[i],(unsigned long long)regs[i]);
+            if (i%4==3) { line[n++]='\n'; { ssize_t w_=write(2,line,(size_t)n); (void)w_; } n=0; }
+        }
+        n=snprintf(line,sizeof(line),"  guest return addresses on the stack:");
+        for (int k=0,found=0;k<512 && found<12 && n<(int)sizeof(line)-24;++k) {
+            uint64_t v;
+            if (compat_safe_read((void *)(uintptr_t)(r->__rsp+8*(uint64_t)k),&v,8)!=8) break;
+            if (image && v-(uintptr_t)image<image_size_hint) { n+=snprintf(line+n,sizeof(line)-n," g%llx",(unsigned long long)(v-(uintptr_t)image)); ++found; }
+        }
+        line[n++]='\n'; { ssize_t w_=write(2,line,(size_t)n); (void)w_; }
+        for (int i=0;i<16;++i) {
+            uint64_t words[6];
+            if (i==7 || regs[i]<0x10000 || compat_safe_read((void *)(uintptr_t)regs[i],words,sizeof(words))!=sizeof(words)) continue;
+            n=snprintf(line,sizeof(line),"  [%s]:",names[i]);
+            for (int k=0;k<6;++k) n+=snprintf(line+n,sizeof(line)-n," %016llx",(unsigned long long)words[k]);
+            line[n++]='\n'; { ssize_t w_=write(2,line,(size_t)n); (void)w_; }
+        }
+    }
+#endif
     if (gpu_enabled) bbgpu_dump_guest_writes(context);
     if (gpu_enabled) bbgpu_report_compiles();
     /* Host call chain (frames with unwind info; guest frames end it). */
@@ -2944,18 +3011,22 @@ static void write_hex(char *out, uint64_t v) {
 }
 static void dump_frames(ucontext_t *uc) {
     char line[] = "  tid=0000000000000000 rip=0000000000000000 image-relative=0000000000000000 host-relative=0000000000000000\n";
-    uintptr_t rip=(uintptr_t)uc->uc_mcontext.gregs[REG_RIP], rbp=(uintptr_t)uc->uc_mcontext.gregs[REG_RBP];
+    uintptr_t rip=(uintptr_t)UC_RIP(uc), rbp=(uintptr_t)UC_RBP(uc);
     uint64_t tid=(uint64_t)gettid();
     /* First argument register: the lock address when a thread waits on a futex. */
     char arg[]="  tid=0000000000000000 rdi=0000000000000000\n";
-    write_hex(arg+6,tid); write_hex(arg+27,(uint64_t)uc->uc_mcontext.gregs[REG_RDI]);
+    write_hex(arg+6,tid); write_hex(arg+27,(uint64_t)UC_RDI(uc));
     { ssize_t written_=write(2,arg,sizeof(arg)-1); (void)written_; }
     for (int depth=0; depth<24; ++depth) {
         write_hex(line+6,tid); write_hex(line+27,rip); write_hex(line+59,rip-(uintptr_t)image); write_hex(line+90,rip-exe_base);
         { ssize_t written_=write(2,line,sizeof(line)-1); (void)written_; }
         uintptr_t frame[2];
+#ifdef __APPLE__
+        if (!rbp || compat_safe_read((void *)rbp,frame,sizeof(frame))!=sizeof(frame)) break;
+#else
         struct iovec local={frame,sizeof(frame)}, remote={(void *)rbp,sizeof(frame)};
         if (!rbp || process_vm_readv(getpid(),&local,1,&remote,1,0)!=(ssize_t)sizeof(frame)) break;
+#endif
         if (frame[0]<=rbp) break;
         rbp=frame[0]; rip=frame[1];
     }
@@ -2966,6 +3037,20 @@ static void watchdog(int sig, siginfo_t *info, void *context) {
     const char head[]="STOP: watchdog timeout; thread stacks:\n";
     { ssize_t written_=write(2,head,sizeof(head)-1); (void)written_; }
     dump_frames(context);
+#ifdef __APPLE__
+    /* Every other thread dumps its own frames (SIGUSR2, thread_dump). */
+    thread_act_array_t list; mach_msg_type_number_t count=0;
+    mach_port_t me=mach_thread_self();
+    if (task_threads(mach_task_self(),&list,&count)==KERN_SUCCESS) {
+        for (mach_msg_type_number_t i=0;i<count;++i) {
+            pthread_t other=list[i]!=me ? pthread_from_mach_thread_np(list[i]) : NULL;
+            if (other) { pthread_kill(other,SIGUSR2); usleep(20000); }
+            mach_port_deallocate(mach_task_self(),list[i]);
+        }
+        vm_deallocate(mach_task_self(),(vm_address_t)list,count*sizeof(*list));
+    }
+    mach_port_deallocate(mach_task_self(),me);
+#else
     int dir=open("/proc/self/task",O_RDONLY|O_DIRECTORY);
     char buffer[4096];
     long n;
@@ -2977,6 +3062,7 @@ static void watchdog(int sig, siginfo_t *info, void *context) {
             if (tid>0 && tid!=self) { syscall(SYS_tgkill,getpid(),tid,SIGUSR2); usleep(20000); }
             at+=d->reclen;
         }
+#endif
     usleep(100000);
     _exit(128 + sig);
 }
@@ -3118,6 +3204,10 @@ void runtime_restart(void) {
     puts("Runtime: restart requested");
     fflush(NULL);
     TerminateProcess(GetCurrentProcess(),75);
+#elif defined(__APPLE__)
+    puts("Runtime: restart requested");
+    fflush(NULL);
+    _exit(75); /* run.py starts the game again */
 #else
     puts("Runtime: restarting through run.sh");
     syscall(SYS_close_range, 3u, ~0u, 0u);
@@ -3189,17 +3279,53 @@ static int start_test(const char *boot) {
     return ok ? 0 : 1;
 }
 #endif
+#ifdef __APPLE__
+/* macOS: the main thread belongs to the window (bbgpu_run_main_thread); everything else, the game
+ * included, runs from here on a thread of its own with the main thread's 16 MiB of stack. */
+static int game_main(int argc, char **argv);
+static struct { int argc; char **argv; } game_arguments;
+static void *game_thread(void *unused) {
+    (void)unused;
+    pthread_setname_np("lbppc:game");
+    exit(game_main(game_arguments.argc, game_arguments.argv));
+}
 int main(int argc, char **argv) {
+    /* Rosetta 2 runs the game's AVX, BMI1, MOVBE and LZCNT instructions but reports them in CPUID only
+     * when this is set at process start (check_cpu, and the game's own checks): start again with it. */
+    if (!getenv("ROSETTA_ADVERTISE_AVX")) {
+        setenv("ROSETTA_ADVERTISE_AVX", "1", 1);
+        char self[4096]; uint32_t length = sizeof(self);
+        if (!_NSGetExecutablePath(self, &length)) execv(self, argv);
+    }
+    if (argc == 2 && !strcmp(argv[1], "--vulkan-only")) return game_main(argc, argv);
+    game_arguments.argc = argc; game_arguments.argv = argv;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, 16u << 20);
+    pthread_t thread;
+    if (pthread_create(&thread, &attr, game_thread, NULL)) { perror("game thread"); return 1; }
+    pthread_attr_destroy(&attr);
+    bbgpu_run_main_thread(); /* returns only by ending the process */
+    return 0;
+}
+static int game_main(int argc, char **argv) {
+#else
+int main(int argc, char **argv) {
+#endif
     setvbuf(stdout, NULL, _IONBF, 0);
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(__APPLE__)
     /* Keep host heap objects handed to the guest (thread handles, TLS) in the
-       non-PIE brk heap, i.e. below 1 TiB: the guest packs pointers into 40 bits. */
+       non-PIE brk heap, i.e. below 1 TiB: the guest packs pointers into 40 bits.
+       (macOS: runtime_thread.c allocates those from low memory itself.) */
     mallopt(M_ARENA_MAX,1);
     mallopt(M_MMAP_THRESHOLD,32*1024*1024);
 #endif
     if (argc == 2 && !strcmp(argv[1], "--vulkan-only")) return vulkan_smoke();
 #ifdef _WIN32
     stub_pool_reserve();
+#endif
+#ifdef __APPLE__
+    runtime_thread_tcb_offset(); /* the guest TCB's pthread key, before libraries take keys */
 #endif
     check_cpu();
     runtime_env_compat_report(); /* LittleBigPlanet 3 PC's LBP3_* names, mapped before main (runtime_env_compat.c) */
@@ -3366,9 +3492,7 @@ int main(int argc, char **argv) {
     char magic[8];
     if (fread(magic, 1, 8, f) != 8 || (memcmp(magic, "BBPROBE1", 8) && memcmp(magic, "BBPROBE2", 8) && memcmp(magic,"BBPROBE3",8) && memcmp(magic,"BBPROBE4",8) && memcmp(magic,"BBPROBE5",8))) fail("bad boot file signature");
     uint64_t size = read64(f), entry = read64(f), ns = read64(f), nr = read64(f);
-#ifdef _WIN32
     image_size_hint=size;
-#endif
     import_count = read64(f);
     uint64_t capabilities = memcmp(magic, "BBPROBE1", 8) ? read64(f) : 0;
     if (capabilities & ~UINT64_C(1)) fail("unknown runtime capabilities");
@@ -3566,6 +3690,8 @@ int main(int argc, char **argv) {
     sync_log_install();
 #ifdef _WIN32
     printf("Guest TCB loads redirected to the TEB TLS slot: %" PRIu64 "\n", patch_tcb_loads(segments, ns));
+#elif defined(__APPLE__)
+    printf("Guest TCB loads redirected to the pthread TSD slot: %" PRIu64 "\n", patch_tcb_loads(segments, ns));
 #endif
     exact_math_install();
     /* LittleBigPlanet 3 PC's 60 fps mode and free camera (runtime_lbp3_60fps.c, merge step S1): after ours, so its byte

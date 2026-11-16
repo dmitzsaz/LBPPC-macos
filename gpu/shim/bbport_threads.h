@@ -10,6 +10,9 @@
 #ifdef _WIN32
 #include <bit>
 #include <windows.h>
+#elif defined(__APPLE__)
+#include <pthread.h>
+#include <pthread/qos.h>
 #else
 #include <sched.h>
 #include <sys/resource.h>
@@ -30,6 +33,17 @@ inline unsigned Available() {
 /// The calling thread only runs when cores are otherwise idle (lowest Windows priority).
 inline void MakeBackground() {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_IDLE);
+}
+#elif defined(__APPLE__)
+/// Hardware threads available to the process (macOS has no affinity masks).
+inline unsigned Available() {
+    return std::max(1u, std::thread::hardware_concurrency());
+}
+
+/// The calling thread yields to the game's threads (utility QoS: still on performance cores
+/// when they are free, unlike the background class, which keeps to the efficiency cores).
+inline void MakeBackground() {
+    pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
 }
 #else
 

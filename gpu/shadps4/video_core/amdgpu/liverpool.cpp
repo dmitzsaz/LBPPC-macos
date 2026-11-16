@@ -142,15 +142,15 @@ bool ComputeReleaseFlush() {
 
 void Liverpool::Process(std::stop_token stoken) {
     Common::SetCurrentThreadName("shadPS4:GpuCommandProcessor");
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(__APPLE__)
     if (clockid_t clock; pthread_getcpuclockid(pthread_self(), &clock) == 0) {
         Lbp3Stats::gpu_thread_clock.store(static_cast<int>(clock));
     }
-#else
+#elif defined(_WIN32)
     Lbp3Stats::gpu_thread_id.store(GetCurrentThreadId());
 #endif
     gpu_id = std::this_thread::get_id();
-#if defined(__linux__) || defined(_WIN32)
+#if defined(__linux__) || defined(_WIN32) || defined(__APPLE__)
     gpu_tid = gettid();
 #endif
 
@@ -1739,7 +1739,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
     }
     if (seq != NoSeq && BbStats::enabled) {
         BbStats::submissions.fetch_add(1, std::memory_order_relaxed);
-#ifndef _WIN32 // bbport: per-thread rusage (Windows: CPU times only)
+#if !defined(_WIN32) && !defined(__APPLE__) // bbport: per-thread rusage (Windows, macOS: CPU times only)
         if (rusage usage{}; getrusage(RUSAGE_THREAD, &usage) == 0) {
             Lbp3Stats::gpu_user_us.store(u64(usage.ru_utime.tv_sec) * 1000000 + usage.ru_utime.tv_usec,
                                        std::memory_order_relaxed);

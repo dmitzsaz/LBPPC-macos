@@ -98,9 +98,11 @@ struct Writer {
 #define LBPPC_CLEAR_PADDING 1
 #endif
 #endif
-#ifndef LBPPC_CLEAR_PADDING
-#error "the pipeline cache needs __builtin_clear_padding (Clang 16 or GCC 11 and later)"
+#if !defined(LBPPC_CLEAR_PADDING) && !defined(__APPLE__)
+#error "the pipeline cache needs __builtin_clear_padding (GCC 11 and later)"
 #endif
+        // lbppc (macOS): Apple clang has no __builtin_clear_padding; the padding is written as
+        // it is, as before 0.2.0-beta3 (the cache files are this Mac's own).
     }
 
     void Write(const auto& v) {

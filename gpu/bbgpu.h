@@ -23,6 +23,12 @@ void bbnet_configure(const char *system, const char *serial, const char *title, 
 void bbnet_initialize(void);
 /* Creates window, Vulkan device, presenter and GPU command processor. */
 int bbgpu_init(const BbGpuConfig *config);
+#ifdef __APPLE__
+/* macOS: Cocoa windows and their events belong to the process's main thread. The loader runs the
+ * game on another thread and gives the main thread to the GPU library here: it waits until
+ * bbgpu_init asks for the window, then creates it and pumps its events until the process ends. */
+void bbgpu_run_main_thread(void);
+#endif
 /* Function for an imported NID ("NID#lib#mod"), or 0 when the GPU library does not provide it. */
 uintptr_t bbgpu_resolve(const char *scoped_nid);
 /* Called first by the loader's SIGSEGV handler: 1 when a GPU page-tracking fault was handled. */

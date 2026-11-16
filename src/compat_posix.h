@@ -1,5 +1,5 @@
-/* Linux counterparts of the Win32 calls probe.c's patches and diagnostics use (the reverse of compat_win.h), so that
- * code stays one copy for both systems. Only what probe.c needs, with the Windows meaning: VirtualAlloc at an address
+/* Linux (and macOS) counterparts of the Win32 calls probe.c's patches and diagnostics use (the reverse of
+ * compat_win.h), so that code stays one copy for all systems. Only what probe.c needs, with the Windows meaning: VirtualAlloc at an address
  * gives exactly that address or nothing, ReadProcessMemory on this process fails instead of faulting, CreateThread
  * starts a detached thread. Included by probe.c after the system headers, with _GNU_SOURCE. */
 #ifndef BB_COMPAT_POSIX_H
@@ -83,6 +83,9 @@ static inline HANDLE CreateThread(void *security, size_t stack, LPTHREAD_START_R
 static inline BOOL CloseHandle(HANDLE handle) { (void)handle; return TRUE; }
 
 /* Memory. */
+#ifndef MAP_FIXED_NOREPLACE
+#define MAP_FIXED_NOREPLACE 0 /* macOS: a hint, which the check below makes exact */
+#endif
 #define MEM_COMMIT 0x1000
 #define MEM_RESERVE 0x2000
 #define PAGE_NOACCESS PROT_NONE
@@ -116,10 +119,16 @@ static inline DWORD GetLastError(void) { return (DWORD)errno; }
 static inline HANDLE GetCurrentProcess(void) { return NULL; }
 static inline BOOL ReadProcessMemory(HANDLE process, const void *address, void *out, size_t size, SIZE_T *got) {
     (void)process;
+#ifdef __APPLE__
+    const size_t n = compat_safe_read(address, out, size); /* compat_mac.c */
+    if (got) *got = n;
+    return n == size;
+#else
     struct iovec local = {out, size}, remote = {(void *)address, size};
     const ssize_t n = process_vm_readv(getpid(), &local, 1, &remote, 1, 0);
     if (got) *got = n > 0 ? (SIZE_T)n : 0;
     return n == (ssize_t)size;
+#endif
 }
 
 /* Standard error (one write per line, as the Windows code means it). */
@@ -135,10 +144,15 @@ static inline BOOL WriteFile(HANDLE file, const void *data, DWORD size, DWORD *w
 /* LBPPC_PROCESS_AFFINITY (test): the cores of the calling thread here; threads started later inherit it. */
 static inline BOOL SetProcessAffinityMask(HANDLE process, DWORD_PTR mask) {
     (void)process;
+#ifdef __APPLE__
+    (void)mask; /* macOS has no thread affinity to set */
+    return TRUE;
+#else
     cpu_set_t set;
     CPU_ZERO(&set);
     for (unsigned i = 0; i < 64 && i < CPU_SETSIZE; ++i) if (mask >> i & 1) CPU_SET(i, &set);
     return sched_setaffinity(0, sizeof(set), &set) == 0;
+#endif
 }
 #endif
 #endif

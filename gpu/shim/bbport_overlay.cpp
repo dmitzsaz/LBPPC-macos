@@ -70,6 +70,17 @@ asm(".section .rdata,\"dr\"\n"
     ".global bb_font_ttf_end\n"
     "bb_font_ttf_end:\n"
     ".text\n");
+#elif defined(__APPLE__)
+asm(".section __TEXT,__const\n"
+    ".p2align 4\n"
+    ".private_extern _bb_font_ttf\n"
+    ".globl _bb_font_ttf\n"
+    "_bb_font_ttf:\n"
+    ".incbin \"" BB_FONT_PATH "\"\n"
+    ".private_extern _bb_font_ttf_end\n"
+    ".globl _bb_font_ttf_end\n"
+    "_bb_font_ttf_end:\n"
+    ".text\n");
 #else
 asm(".section .rodata\n"
     ".balign 16\n"
@@ -98,13 +109,19 @@ bool l3_down = false, r3_down = false, back_down = false, start_down = false;
 
 // What opens the menu (the launcher's Controls page): BB_MENU_KEY, a key's name ("Insert", the
 // default, "F10", ...) or "none"; BB_MENU_PAD, "l3+r3" (the default), "back+start" or "off".
+// lbppc (macOS): Escape by default, as Mac keyboards have no Insert key (the game does not use it).
+#ifdef __APPLE__
+constexpr SDL_Keycode DefaultMenuKey = SDLK_ESCAPE;
+#else
+constexpr SDL_Keycode DefaultMenuKey = SDLK_INSERT;
+#endif
 SDL_Keycode MenuKey() {
     static const SDL_Keycode key = [] {
         const char* name = std::getenv("BB_MENU_KEY");
-        if (!name || !*name) return SDLK_INSERT;
+        if (!name || !*name) return DefaultMenuKey;
         if (!SDL_strcasecmp(name, "none")) return SDLK_UNKNOWN;
         const SDL_Keycode found = SDL_GetKeyFromName(name);
-        return found != SDLK_UNKNOWN ? found : SDLK_INSERT;
+        return found != SDLK_UNKNOWN ? found : DefaultMenuKey;
     }();
     return key;
 }

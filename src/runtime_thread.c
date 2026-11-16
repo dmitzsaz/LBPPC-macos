@@ -17,6 +17,8 @@
 #include <unistd.h>
 #ifdef _WIN32
 #include <windows.h>
+#elif defined(__APPLE__)
+#include <sys/mman.h>
 #else
 #include <sys/syscall.h>
 #include <sys/mman.h>
@@ -85,6 +87,43 @@ static void set_gs(void *base) {
     if (!TlsSetValue(tls_slot,base)) { fprintf(stderr,"STOP: TlsSetValue failed (%lu)\n",GetLastError()); exit(21); }
 }
 #define tls_block_alloc(size) _aligned_malloc(size,64)
+#elif defined(__APPLE__)
+/* macOS x86-64 (also under Rosetta 2): GS is the thread's pthread TSD array and cannot be moved. The
+ * guest TCB lives in a pthread key instead, and the loader rewrites the load to `mov rax, gs:[8*key]`,
+ * the same 9-byte instruction with another displacement (as on Windows). */
+static pthread_key_t tcb_key;
+static int tcb_key_ready;
+uint32_t runtime_thread_tcb_offset(void) {
+    if (!tcb_key_ready) {
+        if (pthread_key_create(&tcb_key,NULL)) { fputs("STOP: no pthread key for the guest TCB\n",stderr); exit(21); }
+        tcb_key_ready=1;
+    }
+    return 8*(uint32_t)tcb_key;
+}
+static void set_gs(void *base) {
+    runtime_thread_tcb_offset();
+    if (pthread_setspecific(tcb_key,base)) { fputs("STOP: pthread_setspecific failed\n",stderr); exit(21); }
+}
+/* The guest keeps thread handles and TCB pointers in 40-bit fields (the Linux build kept them in the
+ * brk heap): Darwin's malloc hands out 0x6000... addresses, so these come from low memory. Never freed. */
+static void *low_alloc(size_t size) {
+    static pthread_mutex_t arena_lock=PTHREAD_MUTEX_INITIALIZER;
+    static unsigned char *chunk;
+    static size_t left;
+    size=(size+63)&~(size_t)63;
+    pthread_mutex_lock(&arena_lock);
+    if (left<size) {
+        size_t bytes=size>(1u<<20) ? size : (1u<<20);
+        chunk=runtime_low_map(bytes,PROT_READ|PROT_WRITE);
+        left=chunk ? bytes : 0;
+    }
+    void *p=NULL;
+    if (chunk && left>=size) { p=chunk; chunk+=size; left-=size; }
+    pthread_mutex_unlock(&arena_lock);
+    return p; /* fresh anonymous memory: zeroed */
+}
+#define tls_block_alloc(size) low_alloc(size)
+#define THREAD_RECORD_ALLOC() low_alloc(sizeof(GuestThread))
 #else
 static void set_gs(void *base) {
     if (syscall(SYS_arch_prctl,ARCH_SET_GS,(unsigned long)base)) { perror("STOP: arch_prctl(ARCH_SET_GS)"); exit(21); }
@@ -107,9 +146,22 @@ static void attach(GuestThread *t) {
     t->tls_block=block; t->tcb=tcb;
     set_gs(tcb);
     current=t;
+#ifdef __APPLE__
+    /* lbppc (macOS): the PS4's floating-point state for threads that run the game's code, as shadPS4 sets it:
+     * MXCSR 0x9fc0 (exceptions masked, round to nearest, flush-to-zero and denormals-are-zero) and the x87
+     * control word 0x037f. The game is written for that: with denormals kept, a length that should be 0 is
+     * a tiny number, the "nothing to normalize" checks pass it, and the division gives infinity and then NaN
+     * in object positions (NaN sort keys, a player dying at every respawn). Fibers take the state of the
+     * thread that makes them. */
+    { const uint32_t mxcsr=0x9fc0; const uint16_t fcw=0x037f; __asm__ volatile("ldmxcsr %0\n fldcw %1" : : "m"(mxcsr), "m"(fcw)); }
+#endif
 }
 static GuestThread *new_thread(void) {
+#ifdef THREAD_RECORD_ALLOC
+    GuestThread *t=THREAD_RECORD_ALLOC();
+#else
     GuestThread *t=calloc(1,sizeof(*t));
+#endif
     if (!t) return NULL;
     t->attr=(ThreadAttr){.magic=ATTR_MAGIC,.policy=1,.prio=DEFAULT_PRIO,.stack=DEFAULT_STACK,.affinity=0x7f};
     return t;
@@ -256,7 +308,11 @@ static ABI int32_t attr_set_guard(ThreadAttr **slot,uint64_t size) {
 static void set_host_name(const char *name) {
     char host[16]={0};
     memcpy(host,name,strnlen(name,sizeof(host)-1));
+#ifdef __APPLE__
+    pthread_setname_np(host); /* Darwin names only the calling thread */
+#else
     pthread_setname_np(pthread_self(),host);
+#endif
 }
 #ifdef _WIN32
 #define exit_setjmp(t) bb_setjmp((t)->exit_jump)

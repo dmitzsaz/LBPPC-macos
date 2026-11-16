@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
+#include <functional>
 #include <boost/asio/io_context.hpp>
 #include "common/polyfill_thread.h"
 #include "video_core/cache_storage.h"
@@ -254,6 +255,12 @@ s32 PS4_SYSV_ABI sceKernelUsleep(u32 microseconds) {
 namespace {
 // SDL video must be driven from one thread: the window lives on its own host thread.
 std::thread g_window_thread;
+#ifdef __APPLE__
+// macOS: the window loop runs on the main thread (bbgpu_run_main_thread).
+std::mutex g_main_job_mutex;
+std::condition_variable g_main_job_cv;
+std::function<void()> g_main_job;
+#endif
 std::mutex g_window_mutex;
 std::condition_variable g_window_cv;
 bool g_window_ready;
@@ -288,6 +295,18 @@ static void StartProfileWriter() {
 }
 #endif
 
+#ifdef __APPLE__
+extern "C" void bbgpu_run_main_thread(void) {
+    std::function<void()> job;
+    {
+        std::unique_lock lock{g_main_job_mutex};
+        g_main_job_cv.wait(lock, [] { return bool(g_main_job); });
+        job = std::move(g_main_job);
+    }
+    job(); // does not return: the window loop ends the process when the window closes
+}
+#endif
+
 extern "C" int bbgpu_init(const BbGpuConfig* config) {
     BbSettings::Load();
 #ifdef BB_PGO_GENERATE
@@ -311,7 +330,7 @@ extern "C" int bbgpu_init(const BbGpuConfig* config) {
     const bool known = !host_size && output >= 0 && output < int(std::size(BbSettings::OutputWidths));
     const s32 width = known ? BbSettings::OutputWidths[output] : config->width;
     const s32 height = known ? BbSettings::OutputHeights[output] : config->height;
-    g_window_thread = std::thread([title, width, height] {
+    auto window_loop = [title, width, height] {
         // (input measurement: see bbgpu_input_note_read)
         Common::SetCurrentThreadName("bb:window");
         auto* window = new Frontend::WindowSDL(width, height, title.c_str());
@@ -335,8 +354,17 @@ extern "C" int bbgpu_init(const BbGpuConfig* config) {
         }
         std::fflush(stdout);
         std::_Exit(0);
-    });
+    };
+#ifdef __APPLE__
+    {
+        std::scoped_lock lock{g_main_job_mutex};
+        g_main_job = std::move(window_loop);
+    }
+    g_main_job_cv.notify_all();
+#else
+    g_window_thread = std::thread(std::move(window_loop));
     g_window_thread.detach();
+#endif
     {
         std::unique_lock lock{g_window_mutex};
         g_window_cv.wait(lock, [] { return g_window_ready; });

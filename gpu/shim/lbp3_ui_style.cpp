@@ -9,16 +9,23 @@
 #define LBP3_FONT_SECTION ".section .rdata,\"dr\"\n"
 #define LBP3_FONT_HIDE(name) ""
 #define LBP3_FONT_END ".text\n"
+#define LBP3_FONT_SYM(name) name
+#elif defined(__APPLE__)
+#define LBP3_FONT_SECTION ".section __TEXT,__const\n"
+#define LBP3_FONT_HIDE(name) ".private_extern _" name "\n"
+#define LBP3_FONT_END ".text\n"
+#define LBP3_FONT_SYM(name) "_" name
 #else
 #define LBP3_FONT_SECTION ".section .rodata\n"
 #define LBP3_FONT_HIDE(name) ".hidden " name "\n"
 #define LBP3_FONT_END ".previous\n"
+#define LBP3_FONT_SYM(name) name
 #endif
 // `sym` .. `sym`_end: the bytes of third_party/fonts/`file`.
 #define LBP3_EMBED_FONT(sym, file)                                                                     \
     asm(LBP3_FONT_SECTION ".balign 16\n" LBP3_FONT_HIDE(#sym) LBP3_FONT_HIDE(#sym "_end")               \
-        ".global " #sym "\n" #sym ":\n.incbin \"" LBP3_FONT_DIR "/" file "\"\n"                         \
-        ".global " #sym "_end\n" #sym "_end:\n" LBP3_FONT_END);                                         \
+        ".global " LBP3_FONT_SYM(#sym) "\n" LBP3_FONT_SYM(#sym) ":\n.incbin \"" LBP3_FONT_DIR "/" file  \
+        "\"\n.global " LBP3_FONT_SYM(#sym "_end") "\n" LBP3_FONT_SYM(#sym "_end") ":\n" LBP3_FONT_END); \
     extern "C" const unsigned char sym[];                                                              \
     extern "C" const unsigned char sym##_end[];
 LBP3_EMBED_FONT(lbp3_font_regular, "Inter-Regular.ttf")
