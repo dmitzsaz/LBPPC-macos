@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <bit>
 #include <numeric>
 
 #include "common/alignment.h"
@@ -75,7 +76,11 @@ void UniqueBuffer::Destroy(const void* caller) {
     if (buffer && Vulkan::RecordCheck::Enabled()) {
         Vulkan::RecordCheck::OnBufferDestroyed(buffer, caller ? caller : __builtin_return_address(0));
     }
-    if (allocation) {
+    if (imported_memory) {
+        device.destroyBuffer(buffer);
+        device.freeMemory(imported_memory);
+        imported_memory = VK_NULL_HANDLE;
+    } else if (allocation) {
         vmaDestroyBuffer(allocator, buffer, allocation);
     } else if (buffer) {
         device.destroyBuffer(buffer);
@@ -88,7 +93,39 @@ void UniqueBuffer::Destroy(const void* caller) {
 void UniqueBuffer::Create(vk::BufferCreateInfo& buffer_ci, MemoryType mem_type,
                           VmaAllocationInfo* out_alloc_info) {
     const bool with_bda = bool(buffer_ci.usage & vk::BufferUsageFlagBits::eShaderDeviceAddress);
-    if (mem_type != MemoryType::Sparse) {
+    if (mem_type == MemoryType::HostImport) {
+        // lbppc: host memory imported as it is (macOS: Metal's no-copy buffer over that memory).
+        const vk::ExternalMemoryBufferCreateInfo external_ci = {
+            .handleTypes = vk::ExternalMemoryHandleTypeFlagBits::eHostAllocationEXT,
+        };
+        buffer_ci.pNext = &external_ci;
+        buffer = Vulkan::Check(device.createBuffer(buffer_ci));
+        buffer_ci.pNext = nullptr;
+        const auto requirements = device.getBufferMemoryRequirements(buffer);
+        const auto [props_result, host_props] = device.getMemoryHostPointerPropertiesEXT(
+            vk::ExternalMemoryHandleTypeFlagBits::eHostAllocationEXT, import_pointer);
+        ASSERT_MSG(props_result == vk::Result::eSuccess, "Host memory import not supported: {}",
+                   vk::to_string(props_result));
+        const u32 type_bits = requirements.memoryTypeBits & host_props.memoryTypeBits;
+        ASSERT_MSG(type_bits != 0, "No memory type can import host memory");
+        const vk::MemoryAllocateFlagsInfo flags_info = {
+            .flags = with_bda ? vk::MemoryAllocateFlagBits::eDeviceAddress : vk::MemoryAllocateFlags{},
+        };
+        const vk::ImportMemoryHostPointerInfoEXT import_info = {
+            .pNext = &flags_info,
+            .handleType = vk::ExternalMemoryHandleTypeFlagBits::eHostAllocationEXT,
+            .pHostPointer = import_pointer,
+        };
+        const auto [alloc_result, memory] = device.allocateMemory(vk::MemoryAllocateInfo{
+            .pNext = &import_info,
+            .allocationSize = buffer_ci.size,
+            .memoryTypeIndex = static_cast<u32>(std::countr_zero(type_bits)),
+        });
+        ASSERT_MSG(alloc_result == vk::Result::eSuccess, "Importing {:#x} bytes of host memory failed: {}",
+                   buffer_ci.size, vk::to_string(alloc_result));
+        imported_memory = memory;
+        Vulkan::Check(device.bindBufferMemory(buffer, imported_memory, 0));
+    } else if (mem_type != MemoryType::Sparse) {
         const VmaAllocationCreateFlags bda_flag =
             with_bda ? VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT : 0;
         const VmaAllocationCreateInfo alloc_ci = {
@@ -136,6 +173,9 @@ Buffer::Buffer(const Vulkan::Instance& instance, VAddr cpu_addr_, u64 size_bytes
                MemoryType mem_type_, std::string_view debug_name)
     : cpu_addr{cpu_addr_}, size_bytes{size_bytes_}, mem_type{mem_type_},
       buffer{instance.GetDevice(), instance.GetAllocator()} {
+    if (mem_type == MemoryType::HostImport) {
+        buffer.import_pointer = reinterpret_cast<void*>(cpu_addr_);
+    }
 
     vk::BufferCreateInfo buffer_ci = {
         .size = size_bytes,
@@ -162,7 +202,7 @@ Buffer::Buffer(const Vulkan::Instance& instance, VAddr cpu_addr_, u64 size_bytes
                                              __builtin_return_address(0));
     }
 
-    if (mem_type != MemoryType::Sparse) {
+    if (mem_type != MemoryType::Sparse && mem_type != MemoryType::HostImport) {
         VkMemoryPropertyFlags property_flags{};
         vmaGetAllocationMemoryProperties(instance.GetAllocator(), buffer.allocation,
                                          &property_flags);
@@ -171,6 +211,18 @@ Buffer::Buffer(const Vulkan::Instance& instance, VAddr cpu_addr_, u64 size_bytes
         }
         is_coherent = property_flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
     }
+}
+
+Buffer Buffer::ImportHost(const Vulkan::Instance& instance, void* pointer, u64 size_bytes,
+                          std::string_view debug_name) {
+    // The constructor creates the buffer from UniqueBuffer::import_pointer: set through a
+    // placeholder address, then the buffer's own address is 0 (it is not one guest range).
+    Buffer buffer{instance, reinterpret_cast<VAddr>(pointer), size_bytes, MemoryType::HostImport,
+                  debug_name};
+    buffer.cpu_addr = 0;
+    buffer.mapped_data = std::span<u8>{static_cast<u8*>(pointer), size_bytes};
+    buffer.is_coherent = true;
+    return buffer;
 }
 
 void Buffer::Flush(u64 offset, u64 size) {

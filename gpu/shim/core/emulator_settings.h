@@ -103,7 +103,14 @@ public:
     u64 ReadbackLinearMaxPixels() {
         static const u64 value = [] {
             const char* v = std::getenv("BB_READBACK_LINEAR");
-            return v && v[0] == '1' ? u64(0) : u64(1280) * 720;
+#ifdef __APPLE__
+            // lbppc (macOS): up to the photos' 640x360; the level select's larger linear targets, copied
+            // every frame, cost a sixth of the frame rate there.
+            constexpr u64 Default = u64(640) * 360;
+#else
+            constexpr u64 Default = u64(1280) * 720;
+#endif
+            return v && v[0] == '1' ? u64(0) : Default;
         }();
         return value;
     }

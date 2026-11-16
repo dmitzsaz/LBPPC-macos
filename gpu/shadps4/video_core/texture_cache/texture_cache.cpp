@@ -1297,7 +1297,7 @@ bool TextureCache::UniformCoverLocked(VAddr begin, VAddr end, u32& value,
 }
 
 void TextureCache::BeginSurfaceFill(VAddr address, u64 size, u32 mask, u32 value) {
-    if (!FillKeepEnabled() || !FillClearEnabled()) {
+    if (!FillKeepEnabled() || !FillClearEnabled() || buffer_cache.IsPoolMode()) {
         return;
     }
     // Seeding: an image the fill touches whose arena contents are not all known. Its parts no
@@ -3307,7 +3307,7 @@ void TextureCache::RefreshImage(Image& image) {
     }
     // lbp3: lbp3 F80 FILLKEEP: the upload below would read the arena (GPU-modified, no guest
     // data waiting to be copied in) and the arena holds one value over the whole image.
-    if (clean && FillKeepEnabled()) {
+    if (clean && FillKeepEnabled() && !buffer_cache.IsPoolMode()) {
         u32 value{};
         const VAddr begin = image.info.guest_address;
         const u64 bytes = image.info.guest_size;

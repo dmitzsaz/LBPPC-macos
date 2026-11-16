@@ -9,6 +9,7 @@
 #include <bit>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <functional>
 #include <magic_enum/magic_enum.hpp>
 #include "lbp3_copy.h"
@@ -30,6 +31,13 @@
 #include "video_core/texture_cache/texture_cache.h"
 
 #include <vk_mem_alloc.h>
+
+extern "C" {
+// runtime_memory.c (lbppc): the backing view of all guest memory, and where a guest range lies in it.
+void* runtime_memory_backing_view(uint64_t* size);
+int runtime_memory_region(uintptr_t address, uintptr_t* start, uintptr_t* end, int* mapped);
+int runtime_memory_backing_offset(uintptr_t address, uint64_t size, uint64_t* offset);
+}
 
 namespace VideoCore {
 
@@ -81,10 +89,33 @@ BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& s
     }
     arena_page_size = u64{1} << arena_page_bits;
     num_arena_pages = u64{1} << (ADDRESS_SPACE_BITS - arena_page_bits);
+    pool_mode = !instance.IsSparseBufferSupported();
+    if (pool_mode) {
+        // lbppc: no sparse buffers (Apple GPUs: neither KosmicKrisp nor MoltenVK has them). The GPU
+        // shares the game's memory instead: the runtime's backing view of all of it is imported as
+        // one buffer (unified memory, no copy), and the page table points into it. Blocks are the
+        // guest's 16 KiB pages, so each lies in one mapping.
+        ASSERT_MSG(instance.IsExternalMemoryHostSupported(),
+                   "The GPU has neither sparse buffers nor host memory import");
+        u64 view_size = 0;
+        void* view = runtime_memory_backing_view(&view_size);
+        ASSERT_MSG(view && view_size, "No backing view of the game's memory");
+        pool_buffer = std::make_unique<Buffer>(
+            Buffer::ImportHost(instance, view, view_size, "Game memory (imported)"));
+        pool_bda = pool_buffer->BufferDeviceAddress();
+        block_size = MIN_BLOCK_SIZE;
+        block_shift = std::bit_width(block_size) - 1;
+        blocks_per_arena_page = arena_page_size / block_size;
+        blocks_per_arena_page_shift = arena_page_bits - block_shift;
+        std::printf("GPU: no sparse buffers; game memory shared with the GPU (%llu MiB imported)\n",
+                    static_cast<unsigned long long>(view_size >> 20));
+        std::fflush(stdout);
+    }
     if (arena_page_bits != MAX_ARENA_PAGE_BITS) {
         LOG_INFO(Render_Vulkan, "Buffer arenas of {} MiB (driver buffer limit {} MiB)",
                  arena_page_size >> 20, instance.GetMaxBufferSize() >> 20);
     }
+    if (!pool_mode) {
     const vk::BufferCreateInfo probe_ci = {
         .flags =
             vk::BufferCreateFlagBits::eSparseBinding | vk::BufferCreateFlagBits::eSparseResidency,
@@ -147,6 +178,7 @@ BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& s
             slabs.push_back(std::move(slab));
         }
     }
+    } // !pool_mode
     ASSERT_MSG(block_shift <= CHUNK_BITS, "Sparse block size {} is over 2 MiB", block_size);
     chunk_used.assign(u64{1} << (ADDRESS_SPACE_BITS - CHUNK_BITS), 0);
     chunk_flags.assign(chunk_used.size(), 0);
@@ -321,7 +353,221 @@ void NoteReadback(VAddr address, u64 size, bool is_write, u64 ns, u64 downloaded
 }
 } // namespace
 
+void BufferCache::UnmapMemory(VAddr device_addr, u64 size) {
+    if (!pool_mode || size == 0) {
+        return;
+    }
+    const u64 first_block = device_addr >> block_shift;
+    const u64 end_block = (device_addr + size + block_size - 1) >> block_shift;
+    liverpool->SendCommand<true>([this, first_block, end_block] {
+        if (!resident_ranges.Overlaps(first_block, end_block)) {
+            return;
+        }
+        resident_ranges.Subtract(first_block, end_block);
+        runtime.FillBuffer(bda_pagetable_buffer.get(), first_block * sizeof(vk::DeviceAddress),
+                           static_cast<u32>((end_block - first_block) * sizeof(vk::DeviceAddress)), 0u);
+    });
+}
+
+void BufferCache::EnsurePoolResident(u64 first_block, u64 last_block) {
+    boost::container::small_vector<std::pair<u64, u64>, 8> gaps;
+    u64 count = 0;
+    resident_ranges.ForEachGap(first_block, last_block + 1, [&](u64 start, u64 end) {
+        gaps.emplace_back(start, end);
+        count += end - start;
+    });
+    if (gaps.empty()) {
+        return;
+    }
+    const auto staging =
+        staging_pool.Request(count * sizeof(vk::DeviceAddress), MemoryType::HostUncached);
+    auto* entries = reinterpret_cast<vk::DeviceAddress*>(staging.mapped);
+    boost::container::small_vector<vk::BufferCopy, 8> copies;
+    u64 offset = staging.offset;
+    for (const auto& [start, end] : gaps) {
+        u64 run_start = start;
+        const auto close_run = [&](u64 run_end) {
+            if (run_end > run_start) {
+                Backing backing;
+                backing.start = run_start;
+                backing.end = run_end;
+                backing.offset = run_start; // adjacent runs merge (CanMergeWith)
+                resident_ranges.Add(backing);
+            }
+        };
+        for (u64 block = start; block < end; ++block) {
+            u64 backing_offset = 0;
+            const bool backed =
+                runtime_memory_backing_offset(block << block_shift, block_size, &backing_offset);
+            *(entries++) = backed ? pool_bda + backing_offset : 0;
+            if (!backed) {
+                close_run(block);
+                run_start = block + 1;
+            }
+        }
+        close_run(end);
+        const u64 copy_size = (end - start) * sizeof(vk::DeviceAddress);
+        copies.emplace_back(offset, start * sizeof(vk::DeviceAddress), copy_size);
+        offset += copy_size;
+    }
+    staging.Flush();
+    runtime.CopyBuffer(staging.buffer, bda_pagetable_buffer.get(), copies);
+}
+
+
+
+// lbppc (pool mode): read-only game data the GPU has not written is copied when the draw is
+// recorded, as the sparse path does. LBPPC signals the game's fences before the GPU has run the
+// draws, and the game then rewrites its per-frame data (camera matrices and the like): read in
+// place, a draw could see the next frame's values (motion blur strength jumping from frame to
+// frame). Small ranges are always copied; larger ones (meshes: gigabytes per second if copied
+// every time) only when they changed since they were last taken. False: read it in place.
+bool BufferCache::TakePoolSnapshot(VAddr device_addr, u32 size,
+                                   std::pair<const Buffer*, u64>& snapshot) {
+    constexpr u64 AlwaysCopied = 256_KB;
+    constexpr u64 Window = 4_MB;
+
+    // One copy per range and submission: draws bind parts of the same buffers again and again,
+    // and a staging copy stays valid until its submission has completed.
+    if (const u64 tick = scheduler.CurrentTick(); tick != pool_snapshot_tick) {
+        pool_snapshots.clear();
+        pool_snapshot_tick = tick;
+    }
+    if (auto it = pool_snapshots.upper_bound(device_addr); it != pool_snapshots.begin()) {
+        --it;
+        if (device_addr + size <= it->second.end) {
+            snapshot = {it->second.buffer, it->second.offset + (device_addr - it->first)};
+            return true;
+        }
+    }
+
+    VAddr copy_start = device_addr;
+    VAddr copy_end = device_addr + size;
+    if (size > AlwaysCopied) {
+        u64 backing_offset = 0;
+        if (!runtime_memory_backing_offset(device_addr, size, &backing_offset)) {
+            return false; // not in one piece: ObtainPoolBuffer copies it anyway
+        }
+        // Part of it was taken earlier in this submission: its pages read clean since, but this
+        // submission's data is that copy.
+        bool taken = false;
+        if (auto it = pool_snapshots.lower_bound(device_addr + size); it != pool_snapshots.begin()) {
+            taken = std::prev(it)->second.end > device_addr;
+        }
+        // Written since it was last taken: page protection, and a sample every 4 KiB compared
+        // with last time (some writes reach the memory without a fault on these pages).
+        bool written = false;
+        memory_tracker->ForEachUploadRange(
+            device_addr, size, false, [&written](auto, auto) { written = true; });
+        u64 view_size = 0;
+        const auto* view =
+            static_cast<const u8*>(runtime_memory_backing_view(&view_size)) + backing_offset;
+        u64 sum = 1469598103934665603ull;
+        for (u64 at = 0; at + sizeof(u64) <= size; at += 4_KB) {
+            u64 word;
+            std::memcpy(&word, view + at, sizeof(word));
+            sum = (sum ^ word) * 1099511628211ull;
+        }
+        auto [entry, first_time] = pool_sums.try_emplace(device_addr, sum);
+        const bool changed = entry->second != sum;
+        entry->second = sum;
+        if (!taken && !first_time && !written && !changed) {
+            return false;
+        }
+        // The aligned window around it, so that other parts of the same buffer bound later in
+        // this submission come from this copy too.
+        uintptr_t region_start = 0;
+        uintptr_t region_end = 0;
+        int mapped = 0;
+        u64 window_offset = 0;
+        if (runtime_memory_region(device_addr, &region_start, &region_end, &mapped) && mapped) {
+            const VAddr start =
+                std::max<VAddr>(Common::AlignDown(device_addr, Window), region_start);
+            const VAddr end =
+                std::min<VAddr>(Common::AlignUp(device_addr + size, Window), region_end);
+            if (runtime_memory_backing_offset(start, end - start, &window_offset)) {
+                copy_start = start;
+                copy_end = end;
+                memory_tracker->ForEachUploadRange(
+                    start, end - start, false, [](auto, auto) {});
+            }
+        }
+    }
+
+    const u64 alignment =
+        std::max<u64>(instance.StorageMinAlignment(), instance.UniformMinAlignment());
+    const u64 copy_size = copy_end - copy_start;
+    const auto staging =
+        staging_pool.Request(std::max<u64>(copy_size, 4), MemoryType::HostUncached, alignment);
+    if (copy_size >= 1_MB && !BbToggle::Disabled(BbToggle::DeferredUploads)) {
+        // On the copy threads, as texture uploads: recording goes on, and the submission (and so
+        // the game's fence) waits for them.
+        constexpr u64 Chunk = 1_MB;
+        for (u64 offset = 0; offset < copy_size; offset += Chunk) {
+            const BbCopy::Item item{
+                .run = &RunGuestCopy,
+                .context = this,
+                .source = copy_start + offset,
+                .destination = reinterpret_cast<u64>(staging.mapped + offset),
+                .size = std::min(Chunk, copy_size - offset),
+                .extra = reinterpret_cast<u64>(staging.buffer),
+            };
+            BbCopy::Async([item] { item.run(item); });
+        }
+    } else {
+        memory->CopySparseMemory(copy_start, staging.mapped, copy_size);
+        staging.Flush();
+    }
+    auto [slot, added] = pool_snapshots.try_emplace(copy_start);
+    if (added || slot->second.end < copy_end) {
+        slot->second = {copy_end, staging.buffer, staging.offset};
+    }
+    snapshot = {staging.buffer, staging.offset + (device_addr - copy_start)};
+    return true;
+}
+
+std::pair<const Buffer*, u64> BufferCache::ObtainPoolBuffer(VAddr device_addr, u32 size,
+                                                            bool is_written, bool is_texel_buffer) {
+    const u64 first_block = device_addr >> block_shift;
+    const u64 last_block = (device_addr + std::max<u32>(size, 1) - 1) >> block_shift;
+    EnsurePoolResident(first_block, last_block);
+    if (is_written) {
+        gpu_modified_ranges.Add(device_addr, std::max<u32>(size, 1));
+    }
+    if (!is_written && !is_texel_buffer &&
+        !gpu_modified_ranges.Intersects(device_addr, std::max<u32>(size, 1))) {
+        std::pair<const Buffer*, u64> snapshot;
+        if (TakePoolSnapshot(device_addr, size, snapshot)) {
+            return snapshot;
+        }
+    }
+    u64 offset = 0;
+    if (runtime_memory_backing_offset(device_addr, std::max<u32>(size, 1), &offset)) {
+        if (is_texel_buffer && !is_written) {
+            SynchronizeMemoryFromImage(pool_buffer.get(), offset, pool_buffer->size_bytes - offset,
+                                       device_addr, size);
+        }
+        return {pool_buffer.get(), offset};
+    }
+    // Not in the backing view in one piece (the executable's own memory, stacks, a range across
+    // mappings): the GPU gets a copy. A GPU write there does not reach the game.
+    ++pool_copies;
+    if (is_written && pool_written_copies++ < 20) {
+        std::printf("GPU: write to game memory %#llx (+%u) outside the shared memory: not kept\n",
+                    static_cast<unsigned long long>(device_addr), size);
+        std::fflush(stdout);
+    }
+    const u64 alignment = std::max<u64>(instance.StorageMinAlignment(), instance.UniformMinAlignment());
+    const auto staging = staging_pool.Request(std::max<u32>(size, 4), MemoryType::HostUncached, alignment);
+    memory->CopySparseMemory(device_addr, staging.mapped, size);
+    staging.Flush();
+    return {staging.buffer, staging.offset};
+}
+
 void BufferCache::ReadMemory(VAddr device_addr, u64 size, bool is_write, bool assume_locks) {
+    if (pool_mode) {
+        return; // the guest's memory is the GPU's: nothing to copy back
+    }
     const auto flush_request = [this, device_addr, size, is_write] {
         const auto started = std::chrono::steady_clock::now();
         const u32 first_block = device_addr >> block_shift;
@@ -578,6 +824,12 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
         stream_buffer.Commit();
         return {&stream_buffer, offset};
     }
+    if (pool_mode) {
+        // lbppc: everything else straight from the game's memory. (Small read-only data the game
+        // wrote was copied above, when the draw is recorded: the game writes its per-frame
+        // constants again as soon as it has its fence, before the GPU has run the draw.)
+        return ObtainPoolBuffer(device_addr, size, is_written, is_texel_buffer);
+    }
     const u64 first_block = device_addr >> block_shift;
     const u64 last_block = (device_addr + size - 1) >> block_shift;
     const auto* arena = GetArena(first_block, last_block);
@@ -603,6 +855,9 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
 }
 
 void BufferCache::SynchronizeArenaRange(VAddr device_addr, u32 size) {
+    if (pool_mode) {
+        return; // lbppc: no arena; the GPU reads the game's memory itself
+    }
     texture_cache.ResolveReadbacks(device_addr, size, true, ReadbackSource::BufferObtain);
     const u64 first_block = device_addr >> block_shift;
     const u64 last_block = (device_addr + size - 1) >> block_shift;
@@ -650,11 +905,20 @@ bool BufferCache::IsRegionCpuModified(VAddr addr, size_t size) {
 }
 
 bool BufferCache::IsRegionGpuModified(VAddr addr, size_t size) {
+    if (pool_mode) {
+        // lbppc: what the GPU has written at any time (never cleared: nothing is copied back). Such
+        // memory is read by the GPU in order with its other work; the rest is the game's own data,
+        // taken when a draw is recorded (the stream buffer, texture uploads through staging).
+        return gpu_modified_ranges.Intersects(addr, size);
+    }
     return memory_tracker->IsRegionGpuModified(addr, size);
 }
 
 void BufferCache::SynchronizeDmaBuffers() {
     fault_process_pending = true;
+    if (pool_mode) {
+        return;
+    }
     for (const auto& range : resident_ranges) {
         const u64 page = range.start >> (arena_page_bits - block_shift);
         const VAddr device_addr = range.start << block_shift;
@@ -816,7 +1080,8 @@ bool BufferCache::SynchronizeMemory(const Buffer* arena, VAddr device_addr, u32 
         runtime.CopyBuffer(src_buffer, arena, copies);
     }
     if (is_texel_buffer && !is_written) {
-        return SynchronizeMemoryFromImage(arena, device_addr, size);
+        const u64 offset = arena->Offset(device_addr);
+        return SynchronizeMemoryFromImage(arena, offset, arena->size_bytes - offset, device_addr, size);
     }
     return false;
 }
@@ -906,12 +1171,13 @@ const Buffer* BufferCache::UploadCopies(const Buffer* arena, std::span<vk::Buffe
     return staging.buffer;
 }
 
-bool BufferCache::SynchronizeMemoryFromImage(const Buffer* arena, VAddr device_addr, u32 size) {
+bool BufferCache::SynchronizeMemoryFromImage(const Buffer* arena, u64 arena_offset, u64 limit,
+                                             VAddr device_addr, u32 size) {
     if (auto type = texture_cache.IsMeta(device_addr)) {
         if (*type == TextureCache::MetaType::HTile) {
             static constexpr u32 ZmaskUncompressed = 0xf;
             texture_cache.NoteArenaWrite(device_addr, size); // lbp3: lbp3 F80
-            runtime.FillBuffer(arena, arena->Offset(device_addr), size, ZmaskUncompressed);
+            runtime.FillBuffer(arena, arena_offset, size, ZmaskUncompressed);
             return true;
         } else {
             LOG_WARNING(Render_Vulkan, "Unhandled metadata type {}", magic_enum::enum_name(*type));
@@ -936,8 +1202,7 @@ bool BufferCache::SynchronizeMemoryFromImage(const Buffer* arena, VAddr device_a
     ASSERT_MSG(device_addr == image.info.guest_address,
                "Texel buffer aliases image subresources {:x} : {:x}", device_addr,
                image.info.guest_address);
-    const u64 arena_offset = arena->Offset(device_addr);
-    auto buffer_copies = ImageToBufferCopies(image, arena->size_bytes - arena_offset);
+    auto buffer_copies = ImageToBufferCopies(image, limit);
     if (buffer_copies.empty()) {
         return false;
     }
@@ -995,6 +1260,10 @@ u32 BufferCache::WriteBackImages(VAddr device_addr, u64 size, const ImageSyncSki
         if (image_size == 0 || image_size > u64{UINT32_MAX} ||
             memory->ClampRangeSize(address, image_size) != image_size) {
             continue;
+        }
+        u64 backing_offset = 0;
+        if (pool_mode && !runtime_memory_backing_offset(address, image_size, &backing_offset)) {
+            continue; // outside the shared memory: a copy would not reach the game
         }
         // Resident, guest writes taken in, and marked as the GPU's: later reads of this memory (an
         // image reloading, a CPU read) take what is written here.
@@ -1367,6 +1636,9 @@ void BufferCache::ReportArena(bool force) {
 }
 
 void BufferCache::RunArenaCollector() {
+    if (pool_mode) {
+        return;
+    }
     const u64 now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
                            std::chrono::steady_clock::now().time_since_epoch())
                            .count();

@@ -58,7 +58,13 @@ struct Values {
     /// start (scripts/upscaling_env.py); the menu changes them (FSR 3.1 / FSR 4 / DLSS switch live, `upscaler`).
     std::atomic<int> upscaling{-1}, upscaling_quality{-1};
     int startup_upscaling = -1, startup_upscaling_quality = -1;
+#ifdef __APPLE__
+    // lbppc: off by default on macOS, where the temporal upscaler and its object motion cost an
+    // M4 about a third of the frame in busy levels.
+    std::atomic<int> upscaler{UpscalerOff};
+#else
     std::atomic<int> upscaler{UpscalerFsr3};
+#endif
     std::atomic<int> preset{NativeAA};
     std::atomic<bool> sharpen{true};
     std::atomic<float> sharpness{0.3f};

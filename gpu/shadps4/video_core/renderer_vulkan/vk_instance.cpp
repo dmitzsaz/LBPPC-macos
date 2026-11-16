@@ -294,6 +294,18 @@ bool Instance::CreateDevice() {
         vk::PhysicalDeviceFaultFeaturesEXT, vk::PhysicalDevicePresentIdFeaturesKHR,
         vk::PhysicalDeviceAntiLagFeaturesAMD, vk::PhysicalDevicePresentWaitFeaturesKHR>();
     features = feature_chain.get().features;
+    // lbppc: LBPPC_NO_GEOMETRY_SHADERS=1 leaves geometry shaders off, and their draws out:
+    // KosmicKrisp emulates them with compute, at a high GPU cost (a third of the frame in busy
+    // levels on an M4). Off by default on macOS; LBPPC_NO_GEOMETRY_SHADERS=0 turns them on there.
+#ifdef __APPLE__
+    constexpr bool geometry_off_by_default = true;
+#else
+    constexpr bool geometry_off_by_default = false;
+#endif
+    if (const char* v = std::getenv("LBPPC_NO_GEOMETRY_SHADERS");
+        v && *v ? *v != '0' : geometry_off_by_default) {
+        features.geometryShader = false;
+    }
 
     const vk::StructureChain properties_chain = physical_device.getProperties2<
         vk::PhysicalDeviceProperties2, vk::PhysicalDeviceVulkan11Properties,
@@ -429,6 +441,11 @@ bool Instance::CreateDevice() {
     }
     image_view_min_lod = add_extension(VK_EXT_IMAGE_VIEW_MIN_LOD_EXTENSION_NAME);
     supports_memory_budget = add_extension(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
+    // lbppc: without sparse buffers the game's memory is imported for the GPU instead.
+    if (!features.sparseBinding || !features.sparseResidencyBuffer) {
+        external_memory_host = add_extension(VK_KHR_EXTERNAL_MEMORY_EXTENSION_NAME) &&
+                               add_extension(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
+    }
     // bbport: FSR 4 v07 INT8 (vk_temporal_upscaler): quad derivatives in compute shaders.
     compute_shader_derivatives = add_extension(VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME);
     // bbport: FSR 4.1.1 passes (dot2 of halves accumulated in float, as vkd3d-proton translates them).

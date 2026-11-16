@@ -272,7 +272,8 @@ const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(PipelineSelection& se
         info.sw.vs.instance_sgpr_offset = sel.draw_indirect_params.instance_sgpr_offset;
         info.sw.vs.tess_emulated_primitive =
             regs.primitive_type == AmdGpu::PrimitiveType::RectList ||
-            regs.primitive_type == AmdGpu::PrimitiveType::QuadList;
+            (regs.primitive_type == AmdGpu::PrimitiveType::QuadList &&
+             !LiverpoolToVK::QuadListsAsTriangles());
         break;
     case SwStage::TessellationControl: {
         info.sw.tcs.num_input_control_points = regs.ls_hs_config.hs_input_control_points;
@@ -1141,7 +1142,9 @@ bool PipelineCache::RefreshGraphicsStages(PipelineSelection& sel) {
     switch (regs.stage_enable.raw) {
     case AmdGpu::ShaderStageEnable::VgtStages::EsGs:
         if (!instance.IsGeometryStageSupported()) {
-            LOG_WARNING(Render_Vulkan, "Geometry shader stage unsupported, skipping");
+            if (static bool said; !std::exchange(said, true)) { // lbppc: once (Apple GPUs: every frame)
+                LOG_WARNING(Render_Vulkan, "Geometry shader stage unsupported, skipping such draws");
+            }
             return false;
         }
         if (regs.vgt_gs_mode.onchip || regs.vgt_strmout_config.raw) {
@@ -1174,7 +1177,9 @@ bool PipelineCache::RefreshGraphicsStages(PipelineSelection& sel) {
             return false;
         }
         if (!instance.IsGeometryStageSupported()) {
-            LOG_WARNING(Render_Vulkan, "Geometry shader stage unsupported, skipping");
+            if (static bool said; !std::exchange(said, true)) { // lbppc: once (Apple GPUs: every frame)
+                LOG_WARNING(Render_Vulkan, "Geometry shader stage unsupported, skipping such draws");
+            }
             return false;
         }
         if (regs.vgt_gs_mode.onchip || regs.vgt_strmout_config.raw) {

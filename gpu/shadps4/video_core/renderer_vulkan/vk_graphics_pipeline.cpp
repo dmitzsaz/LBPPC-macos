@@ -76,7 +76,8 @@ GraphicsPipeline::GraphicsPipeline(
     }
 
     const bool is_rect_list = key.prim_type == AmdGpu::PrimitiveType::RectList;
-    const bool is_quad_list = key.prim_type == AmdGpu::PrimitiveType::QuadList;
+    const bool is_quad_list = key.prim_type == AmdGpu::PrimitiveType::QuadList &&
+                              !LiverpoolToVK::QuadListsAsTriangles();
     const bool clip_discard =
         !infos[u32(Shader::SwStage::Fragment)] &&
         runtime_infos[u32(Shader::SwStage::Fragment)].hw.fs.clip_distance_emulation;
@@ -146,7 +147,8 @@ void GraphicsPipeline::Build(vk::PipelineCache pipeline_cache, const Serializati
     };
 
     const bool is_rect_list = key.prim_type == AmdGpu::PrimitiveType::RectList;
-    const bool is_quad_list = key.prim_type == AmdGpu::PrimitiveType::QuadList;
+    const bool is_quad_list = key.prim_type == AmdGpu::PrimitiveType::QuadList &&
+                              !LiverpoolToVK::QuadListsAsTriangles();
     const vk::PipelineTessellationStateCreateInfo tessellation_state = {
         .patchControlPoints = is_rect_list ? 3U : (is_quad_list ? 4U : key.patch_control_points),
     };

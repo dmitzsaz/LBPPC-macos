@@ -2958,12 +2958,39 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         Crumbs::NoteDraw(pass, 'i', vs_info.pgm_hash, ps_stage ? ps_stage->pgm_hash : 0,
                          num_indices);
     }
+    vk::Buffer quad_indices{};
+    if (!is_indexed && regs.primitive_type == AmdGpu::PrimitiveType::QuadList &&
+        LiverpoolToVK::QuadListsAsTriangles()) {
+        // lbppc: quads 0-1-2-3 as triangles 0-1-2 and 0-2-3 over a fixed index buffer; the
+        // vertex offset moves it along, so the vertex shader sees the same vertex indices.
+        if (!quad_index_buffer) {
+            quad_index_buffer = std::make_unique<VideoCore::Buffer>(
+                instance, 0, QuadIndexMaxQuads * 6 * sizeof(u32),
+                VideoCore::MemoryType::HostUncached, "Quad list indices");
+            auto* indices = reinterpret_cast<u32*>(quad_index_buffer->mapped_data.data());
+            for (u32 q = 0; q < QuadIndexMaxQuads; ++q) {
+                const u32 v = q * 4;
+                const u32 quad[6] = {v, v + 1, v + 2, v, v + 2, v + 3};
+                std::memcpy(indices + q * 6, quad, sizeof(quad));
+            }
+            quad_index_buffer->Flush(0, QuadIndexMaxQuads * 6 * sizeof(u32));
+        }
+        quad_indices = quad_index_buffer->Handle();
+    }
     scheduler.Record([=](vk::CommandBuffer cmdbuf) {
         if (crumb) {
             Crumbs::Mark(cmdbuf, crumb, false);
         }
         const auto draw = [&] {
-            if (is_indexed) {
+            if (quad_indices) {
+                cmdbuf.bindIndexBuffer(quad_indices, 0, vk::IndexType::eUint32);
+                for (u32 done = 0; done + 4 <= num_indices;) {
+                    const u32 quads = std::min((num_indices - done) / 4, QuadIndexMaxQuads);
+                    cmdbuf.drawIndexed(quads * 6, num_instances, 0, s32(first_vertex + done),
+                                       first_instance);
+                    done += quads * 4;
+                }
+            } else if (is_indexed) {
                 cmdbuf.drawIndexed(num_indices, num_instances, 0, s32(first_vertex),
                                    first_instance);
             } else {
@@ -3219,6 +3246,14 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
     BindVertexBuffers(pipeline);
     if (is_indexed) {
         BindIndexBuffer(0, true);
+    } else if (liverpool->regs.primitive_type == AmdGpu::PrimitiveType::QuadList &&
+               LiverpoolToVK::QuadListsAsTriangles()) {
+        static bool warned = false;
+        if (!warned) {
+            warned = true;
+            std::printf("lbppc: an indirect quad list draw is drawn as triangles without its "
+                        "quad indices (LBPPC_QUAD_TESS=1 draws it through tessellation)\n");
+        }
     }
 
     const auto size = stride * max_count;
@@ -3373,7 +3408,9 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
         const char* env = std::getenv("LBP3_FILL_HLE"); // lbp3 F80: default on (Seth OK), =0 off
         return !env || env[0] != '0';
     }();
-    const bool fill_keep_on = VideoCore::TextureCache::FillKeepEnabled();
+    // lbppc: not in pool mode, where there is no arena of its own: the GPU uses the game's memory.
+    const bool fill_keep_on =
+        VideoCore::TextureCache::FillKeepEnabled() && !buffer_cache.IsPoolMode();
     VAddr exact_address{};
     u64 exact_size{};
     u32 exact_mask{};
@@ -6752,6 +6789,7 @@ void Rasterizer::RegisterMemory(VAddr addr, u64 size) {
 void Rasterizer::UnmapMemory(VAddr addr, u64 size) {
     DrainDrawPipe();
     buffer_cache.InvalidateMemory(addr, size);
+    buffer_cache.UnmapMemory(addr, size);
     texture_cache.UnmapMemory(addr, size);
     {
         std::scoped_lock lock{mapped_ranges_mutex};
@@ -7240,7 +7278,7 @@ std::thread::id Rasterizer::GetGpuCommandProcessorThread() {
     return liverpool->GetGpuCommandProcessorThread();
 }
 
-#if defined(__linux__) || defined(_WIN32)
+#if defined(__linux__) || defined(_WIN32) || defined(__APPLE__)
 u32 Rasterizer::GetGpuCommandProcessorThreadId() {
     return liverpool->GetGpuCommandProcessorThreadId();
 }

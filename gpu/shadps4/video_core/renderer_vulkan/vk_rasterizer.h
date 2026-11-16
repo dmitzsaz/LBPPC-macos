@@ -182,7 +182,7 @@ public:
     }
 
     std::thread::id GetGpuCommandProcessorThread();
-#if defined(__linux__) || defined(_WIN32)
+#if defined(__linux__) || defined(_WIN32) || defined(__APPLE__)
     u32 GetGpuCommandProcessorThreadId();
 #endif
 
@@ -536,6 +536,9 @@ private:
         vk::IndexType type;
         u64 size; ///< bound range (bindIndexBuffer2KHR)
     } index_bind{};
+    /// lbppc: indices that draw quad lists as triangles (LiverpoolToVK::QuadListsAsTriangles).
+    static constexpr u32 QuadIndexMaxQuads = 1u << 16;
+    std::unique_ptr<VideoCore::Buffer> quad_index_buffer;
     /// The direct draw whose vertex/index buffers BindResources may resolve early.
     struct DrawInputs {
         const GraphicsPipeline* pipeline;

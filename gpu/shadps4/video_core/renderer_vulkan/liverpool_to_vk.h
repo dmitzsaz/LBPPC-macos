@@ -23,6 +23,11 @@ bool IsPrimitiveCulled(AmdGpu::PrimitiveType type);
 
 vk::PrimitiveTopology PrimitiveType(AmdGpu::PrimitiveType type);
 
+/// lbppc: non-indexed quad lists drawn as triangle lists over a fixed index buffer instead of
+/// through tessellation (on by default on macOS: KosmicKrisp's tessellation emulation splits the
+/// render pass for every such draw). LBPPC_QUAD_TESS=1 keeps tessellation.
+bool QuadListsAsTriangles();
+
 vk::PolygonMode PolygonMode(AmdGpu::PolygonMode mode);
 
 vk::CullModeFlags CullMode(AmdGpu::CullMode mode);

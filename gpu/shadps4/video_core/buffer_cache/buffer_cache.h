@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <map>
 #include "lbp3_copy.h"
 
 #include <deque>
@@ -90,6 +91,16 @@ public:
 
     /// Invalidates any buffer in the logical page range.
     void InvalidateMemory(VAddr device_addr, u64 size, bool assume_locks = false);
+
+    /// lbppc: the guest unmapped [device_addr, +size): without sparse buffers (pool mode) its page
+    /// table entries pointed at the backing it had, so they are cleared.
+    void UnmapMemory(VAddr device_addr, u64 size);
+
+    /// lbppc: true when game memory is shared with the GPU through the imported backing view
+    /// (no sparse buffers: Apple GPUs through KosmicKrisp).
+    [[nodiscard]] bool IsPoolMode() const noexcept {
+        return pool_mode;
+    }
 
     /// lbp3: a guest write fault at `device_addr` was handled; unprotect its neighbourhood.
     void ExtendWriteFault(VAddr device_addr);
@@ -225,7 +236,18 @@ private:
     const Buffer* UploadCopies(const Buffer* arena, std::span<vk::BufferCopy> copies,
                                size_t total_size_bytes);
 
-    bool SynchronizeMemoryFromImage(const Buffer* arena, VAddr device_addr, u32 size);
+    bool SynchronizeMemoryFromImage(const Buffer* buffer, u64 offset, u64 limit, VAddr device_addr,
+                                    u32 size);
+
+    /// lbppc (pool mode): the binding for a guest range, from the imported backing view when it lies
+    /// there in one piece, else a copy (the executable's memory, stacks).
+    std::pair<const Buffer*, u64> ObtainPoolBuffer(VAddr device_addr, u32 size, bool is_written,
+                                                   bool is_texel_buffer);
+    /// lbppc (pool mode): read-only game data copied as the draw is recorded (see the definition);
+    /// false when it is read in place.
+    bool TakePoolSnapshot(VAddr device_addr, u32 size, std::pair<const Buffer*, u64>& snapshot);
+    /// lbppc (pool mode): page table entries of the blocks, pointing into the backing view.
+    void EnsurePoolResident(u64 first_block, u64 last_block);
 
     const Vulkan::Instance& instance;
     Vulkan::Scheduler& scheduler;
@@ -302,6 +324,21 @@ private:
     u64 arena_start_ns{};
     u32 block_size{};
     u32 block_shift{};
+    /// lbppc: pool mode (see IsPoolMode): the imported backing view and its device address.
+    bool pool_mode{};
+    std::unique_ptr<Buffer> pool_buffer;
+    vk::DeviceAddress pool_bda{};
+    u64 pool_copies{}, pool_written_copies{};
+    /// lbppc: read-only game data copied this submission (TakePoolSnapshot), by start address.
+    struct PoolSnapshot {
+        VAddr end;
+        const Buffer* buffer;
+        u64 offset;
+    };
+    std::map<VAddr, PoolSnapshot> pool_snapshots;
+    u64 pool_snapshot_tick{~0ull};
+    /// lbppc: a sample of the larger read-only ranges as last taken, to see them change.
+    std::unordered_map<VAddr, u64> pool_sums;
     u32 blocks_per_arena_page{};
     u32 blocks_per_arena_page_shift{};
 };

@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <cstdlib>
 #include <span>
 #include <unordered_map>
 
@@ -219,6 +220,19 @@ public:
 
     /// Returns true when VK_EXT_primitive_topology_list_restart is supported for regular lists.
     bool IsListRestartSupported() const {
+#ifdef __APPLE__
+        // lbppc: KosmicKrisp unrolls every list draw with restart on in a compute pass, which
+        // splits the render pass (tile stores and loads: half the frame rate on the level map).
+        // The game leaves restart on for lists without restart indices in them; LBPPC_LIST_RESTART=1
+        // keeps it.
+        static const bool keep = [] {
+            const char* v = std::getenv("LBPPC_LIST_RESTART");
+            return v && *v == '1';
+        }();
+        if (!keep) {
+            return false;
+        }
+#endif
         return list_restart && list_restart_features.primitiveTopologyListRestart;
     }
 
@@ -397,6 +411,17 @@ public:
     }
 
     /// Returns if the device is an integrated GPU.
+    /// lbppc: sparse residency buffers (the buffer cache's game memory arenas need them).
+    bool IsSparseBufferSupported() const {
+        return features.sparseBinding && features.sparseResidencyBuffer;
+    }
+
+    /// lbppc: host memory can be imported (VK_EXT_external_memory_host): without sparse buffers
+    /// the buffer cache shares the game's memory with the GPU this way (Apple GPUs, KosmicKrisp).
+    bool IsExternalMemoryHostSupported() const {
+        return external_memory_host;
+    }
+
     bool IsIntegrated() const {
         return properties.deviceType == vk::PhysicalDeviceType::eIntegratedGpu;
     }
@@ -643,6 +668,7 @@ private:
     bool native_fsr411{}; // Windows: AMD's DX12 runtime through shared GPU memory
     int native_fsr411_status{5}, fsr_dx12_interop_status{5}, fsr4vk_status{5};
     bool supports_memory_budget{};
+    bool external_memory_host{};
     bool supports_block_texel_view{};
     u64 total_memory_budget{};
     std::vector<size_t> valid_heaps;

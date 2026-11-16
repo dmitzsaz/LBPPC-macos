@@ -33,6 +33,7 @@ enum class MemoryType : u8 {
     HostCached,   ///< Requires a host visible memory type optimized for GPU to CPU readbacks
     Stream,       ///< Requests device local host visible buffer, falling back host memory.
     Sparse,       ///< Requires an unbacked sparse resident buffer.
+    HostImport,   ///< lbppc: host memory imported as is (VK_EXT_external_memory_host); no copy.
 };
 
 constexpr vk::BufferUsageFlags ReadFlags =
@@ -54,7 +55,9 @@ struct UniqueBuffer {
         : device{other.device}, buffer{std::exchange(other.buffer, VK_NULL_HANDLE)},
           bda_addr{std::exchange(other.bda_addr, 0)},
           allocator{std::exchange(other.allocator, VK_NULL_HANDLE)},
-          allocation{std::exchange(other.allocation, VK_NULL_HANDLE)} {}
+          allocation{std::exchange(other.allocation, VK_NULL_HANDLE)},
+          import_pointer{std::exchange(other.import_pointer, nullptr)},
+          imported_memory{std::exchange(other.imported_memory, VK_NULL_HANDLE)} {}
 
     UniqueBuffer& operator=(UniqueBuffer&& other) noexcept {
         if (this != &other) {
@@ -64,6 +67,8 @@ struct UniqueBuffer {
             bda_addr = std::exchange(other.bda_addr, 0);
             allocator = std::exchange(other.allocator, VK_NULL_HANDLE);
             allocation = std::exchange(other.allocation, VK_NULL_HANDLE);
+            import_pointer = std::exchange(other.import_pointer, nullptr);
+            imported_memory = std::exchange(other.imported_memory, VK_NULL_HANDLE);
         }
         return *this;
     }
@@ -79,11 +84,19 @@ struct UniqueBuffer {
     vk::DeviceAddress bda_addr{};
     VmaAllocator allocator;
     VmaAllocation allocation{};
+    /// lbppc (MemoryType::HostImport): the host memory to import, and the memory object made of it.
+    void* import_pointer{};
+    vk::DeviceMemory imported_memory{};
 };
 
 struct Buffer {
     explicit Buffer(const Vulkan::Instance& instance, VAddr cpu_addr_, u64 size_bytes_,
                     MemoryType mem_type, std::string_view debug_name = "");
+
+    /// lbppc: a buffer over host memory as it is (VK_EXT_external_memory_host): the GPU reads and
+    /// writes those very bytes. cpu_addr is 0; the pointer and size must be page aligned.
+    static Buffer ImportHost(const Vulkan::Instance& instance, void* pointer, u64 size_bytes,
+                             std::string_view debug_name);
 
     Buffer& operator=(const Buffer&) = delete;
     Buffer(const Buffer&) = delete;
