@@ -73,7 +73,7 @@ endif()
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(XXHASH REQUIRED IMPORTED_TARGET libxxhash)
 pkg_check_modules(SDL3 REQUIRED IMPORTED_TARGET sdl3)
-if (NOT WIN32)
+if (NOT WIN32 AND NOT APPLE)
     pkg_check_modules(X11 REQUIRED IMPORTED_TARGET x11)
 endif()
 find_package(miniz QUIET)
@@ -209,10 +209,27 @@ set(COMMON
     shim/common/logging/log.cpp)
 file(GLOB AVPLAYER CONFIGURE_DEPENDS shadps4/core/libraries/avplayer/*.cpp)
 pkg_check_modules(FFMPEG REQUIRED IMPORTED_TARGET libavformat libavcodec libavutil libswscale libswresample)
+if (APPLE)
+    # pkg-config's "-framework X" pairs reach CMake as separate words, and CMake drops the repeated
+    # "-framework" ones: the frameworks are linked by name below instead.
+    set(BB_FFMPEG_FRAMEWORKS AudioToolbox VideoToolbox CoreFoundation CoreMedia CoreVideo CoreServices)
+    foreach(property INTERFACE_LINK_OPTIONS INTERFACE_LINK_LIBRARIES)
+        get_target_property(values PkgConfig::FFMPEG ${property})
+        if (values)
+            list(FILTER values EXCLUDE REGEX "^-framework$")
+            foreach(framework IN LISTS BB_FFMPEG_FRAMEWORKS)
+                list(REMOVE_ITEM values ${framework})
+            endforeach()
+            set_target_properties(PkgConfig::FFMPEG PROPERTIES ${property} "${values}")
+        endif()
+    endforeach()
+    list(TRANSFORM BB_FFMPEG_FRAMEWORKS PREPEND "-framework ")
+    set_property(TARGET PkgConfig::FFMPEG APPEND PROPERTY INTERFACE_LINK_LIBRARIES ${BB_FFMPEG_FRAMEWORKS})
+endif()
 file(GLOB SHIM_SOURCES CONFIGURE_DEPENDS shim/*.cpp shim/*/*.cpp)
 # Windows: a DLL cannot leave the runtime_* symbols for LBPPC-Game.exe to resolve, so the
 # library is static there and linked into the executable.
-if (WIN32)
+if (WIN32 OR APPLE)
     set(BBGPU_KIND STATIC)
 else()
     set(BBGPU_KIND SHARED)
@@ -263,6 +280,17 @@ target_compile_definitions(bbnet PRIVATE CPPHTTPLIB_OPENSSL_SUPPORT CPPHTTPLIB_Z
 # verification failed" (error 10) on some PCs.
 target_compile_definitions(bbnet PRIVATE CPPHTTPLIB_DISABLE_WINDOWS_AUTOMATIC_ROOT_CERTIFICATES_UPDATE)
 target_link_libraries(bbnet PRIVATE OpenSSL::SSL OpenSSL::Crypto ZLIB::ZLIB)
+if (APPLE)
+    find_path(MINIUPNPC_INCLUDE miniupnpc.h PATH_SUFFIXES miniupnpc REQUIRED)
+    find_library(MINIUPNPC_LIBRARY NAMES libminiupnpc.a miniupnpc REQUIRED)
+    target_include_directories(bbnet PRIVATE "${MINIUPNPC_INCLUDE}")
+    target_compile_definitions(bbnet PRIVATE MINIUPNP_STATICLIB)
+    target_link_libraries(bbnet PRIVATE "${MINIUPNPC_LIBRARY}")
+    # cpp-httplib reads the system's root certificates from the keychain.
+    target_link_libraries(bbnet PUBLIC "-framework Security" "-framework CoreFoundation")
+    target_compile_options(bbnet PRIVATE
+        $<$<COMPILE_LANGUAGE:CXX>:-include ${CMAKE_CURRENT_SOURCE_DIR}/shim/bb_mac_compat.h>)
+endif()
 if (WIN32)
     target_sources(bbnet PRIVATE third_party/wepoll/wepoll.c)
     target_include_directories(bbnet PRIVATE third_party/wepoll)
@@ -308,7 +336,7 @@ target_include_directories(bbgpu PRIVATE shim shadps4 ${SHADER_INCLUDE} third_pa
 target_compile_definitions(bbgpu PRIVATE BOOST_ASIO_STANDALONE NDEBUG)
 target_compile_options(bbgpu PRIVATE -Wno-deprecated-declarations -Wno-missing-field-initializers)
 # Runtime symbols (runtime_memory_*, runtime_process_*) resolve against LBPPC-Game.
-if (NOT WIN32)
+if (NOT WIN32 AND NOT APPLE)
     target_link_options(bbgpu PRIVATE -Wl,--allow-shlib-undefined)
 endif()
 target_link_libraries(bbgpu PRIVATE ffx-vulkan::portable ffx-vulkan::fsr4-v07-vulkan
@@ -327,6 +355,15 @@ if (WIN32)
     target_include_directories(bbgpu PRIVATE fsr411_dx12 fsr411_dx12/sdk/api/include fsr411_dx12/sdk/upscalers/include)
     target_compile_options(bbgpu PRIVATE -include ${CMAKE_CURRENT_SOURCE_DIR}/shim/bb_win_compat.h)
     target_link_libraries(bbgpu PUBLIC Vulkan::Vulkan ws2_32 bcrypt ntdll synchronization winmm d3d12 d3d11 dxgi dxguid gdi32 user32)
+elseif (APPLE)
+    # macOS (x86-64 under Rosetta 2): Vulkan through the loader next to the executable and its ICD
+    # (KosmicKrisp: Vulkan on Metal); the window is SDL's Cocoa one with a CAMetalLayer.
+    target_compile_definitions(bbgpu PUBLIC VK_USE_PLATFORM_METAL_EXT)
+    # ucontext_t for the fault handlers; _DARWIN_C_SOURCE keeps the rest of the system headers.
+    target_compile_definitions(bbgpu PRIVATE _XOPEN_SOURCE=700 _DARWIN_C_SOURCE)
+    target_compile_options(bbgpu PRIVATE -include ${CMAKE_CURRENT_SOURCE_DIR}/shim/bb_mac_compat.h)
+    target_link_libraries(bbgpu PUBLIC "-framework Metal" "-framework QuartzCore" "-framework Cocoa"
+        "-framework IOKit" "-framework CoreFoundation")
 else()
     target_link_libraries(bbgpu PUBLIC PkgConfig::X11)
 endif()
@@ -385,6 +422,33 @@ if (WIN32)
         fsr411_dx12/sdk/api/include fsr411_dx12/sdk/upscalers/include)
     target_compile_definitions(bb-gpu-capabilities PRIVATE NOMINMAX)
     target_link_libraries(bb-gpu-capabilities PRIVATE Vulkan::Vulkan d3d12 dxgi)
+endif()
+
+# lbppc (macOS): like Windows, the loader and the HLE runtime are linked here into LBPPC-Game.
+# The executable reserves the guest's address ranges as zerofill segments (src/compat_mac.c) at
+# fixed addresses, and itself sits far above them (shadPS4 does the same on macOS).
+if (APPLE)
+    file(GLOB BB_RUNTIME CONFIGURE_DEPENDS ../src/runtime*.c)
+    file(GLOB BB_ATRAC9 CONFIGURE_DEPENDS ../third_party/LibAtrac9/C/src/*.c)
+    add_library(atrac9 STATIC ${BB_ATRAC9})
+    target_compile_options(atrac9 PRIVATE -w)
+    set_target_properties(atrac9 PROPERTIES C_STANDARD 99 INTERPROCEDURAL_OPTIMIZATION OFF)
+    add_executable(LBPPC-Game ../src/probe.c ${BB_RUNTIME} ../src/compat_mac.c ../src/vulkan_smoke.c)
+    set_target_properties(LBPPC-Game PROPERTIES C_STANDARD 11 C_EXTENSIONS ON)
+    target_compile_options(LBPPC-Game PRIVATE $<$<COMPILE_LANGUAGE:C>:-Wall -Wextra -Wno-unused-function
+        -Wno-unused-variable -Wno-undefined-internal -Wno-deprecated-declarations>)
+    target_include_directories(LBPPC-Game PRIVATE .. ../src)
+    # The runtime's exit(code) ends the process without C++ static destructors (bb_exit, compat_mac.c):
+    # the window, GPU and guest threads still run then, and destroyed mutexes under them aborted it.
+    target_compile_definitions(LBPPC-Game PRIVATE exit=bb_exit)
+    target_link_libraries(LBPPC-Game PRIVATE bbgpu atrac9 -pthread)
+    set_target_properties(LBPPC-Game PROPERTIES BUILD_RPATH "@executable_path" INSTALL_RPATH "@executable_path")
+    target_link_options(LBPPC-Game PRIVATE
+        "LINKER:-no_pie,-no_fixup_chains,-pagezero_size,0x4000"
+        "LINKER:-segaddr,GUEST_LOW,0x400000,-segaddr,GUEST_USER,0x7000000000"
+        "LINKER:-image_base,0x700000000000,-stack_size,0x1000000")
+    add_executable(bb-gpu-capabilities ../tools/gpu_capabilities.c)
+    target_link_libraries(bb-gpu-capabilities PRIVATE Vulkan::Vulkan)
 endif()
 
 # Explicit test targets; neither launches the game nor needs a Vulkan device.

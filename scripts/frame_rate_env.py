@@ -12,6 +12,7 @@ LBPPC_60FPS_ONLINE=0 brings back the old rule (online sessions stay at 30).
 LBPPC_FRAME_RATE_LIMIT set by a tester is a session override (the in-game menu's later choice is still saved).
 """
 
+import sys
 from pathlib import Path
 
 DEFAULT_MODE = '23'  # their default (lbp3_settings.h lbp3_60fps_mode: X, the full interpolation)
@@ -94,6 +95,8 @@ def read_limit(ini: Path) -> int:
 
 def apply(env: dict, ini: Path) -> str:
     """Sets the session's frame rate variables in env (before the 30 FPS defaults are set); returns a log line."""
+    if sys.platform == 'darwin':
+        return ''  # lbppc: the extra-frame hooks are in the Windows build only (src/runtime_lbp3_60fps.c): 30
     if env.get('LBPPC_FRAME_RATE_LIMIT'):
         try:
             limit = normalize(int(env['LBPPC_FRAME_RATE_LIMIT']))

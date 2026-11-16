@@ -5,6 +5,64 @@ mkdir -p out
 # Windows: MSYS2 CLANG64 (packages in packaging/windows/README.md). The GPU library is static
 # there and CMake links LBPPC-Game.exe as well; no PGO (GCC-only flags), LTO off by default.
 case $(uname -s) in
+Darwin)
+    # macOS on Apple Silicon: an x86-64 build run by Rosetta 2 (the game's code is x86-64), its
+    # dependencies from vcpkg (x64-osx, packaging/macos/triplets), Vulkan through KosmicKrisp (Mesa's
+    # Vulkan on Metal, built by packaging/macos/build_kosmickrisp.sh into KOSMICKRISP_DIR).
+    vcpkg_root=${VCPKG_ROOT:-$HOME/vcpkg}
+    deps=${LBPPC_DEPS:-$HOME/LBPPC-deps/installed}
+    kosmickrisp=${KOSMICKRISP_DIR:-$HOME/LBPPC-deps/kosmickrisp/out}
+    for tool in cmake ninja pkg-config glslang; do
+        command -v "$tool" >/dev/null || { echo "Need $tool (brew install cmake ninja pkgconf glslang)." >&2; exit 1; }
+    done
+    [[ -x $vcpkg_root/vcpkg ]] || { echo "Need vcpkg in $vcpkg_root (git clone https://github.com/microsoft/vcpkg && bootstrap-vcpkg.sh), or set VCPKG_ROOT." >&2; exit 1; }
+    "$vcpkg_root/vcpkg" install --overlay-triplets="$PWD/packaging/macos/triplets" --triplet x64-osx \
+        --host-triplet arm64-osx --x-install-root="$deps" fmt boost-headers boost-asio boost-container \
+        boost-icl boost-spirit boost-intrusive boost-pool boost-timer boost-preprocessor boost-container-hash \
+        boost-bind robin-map vulkan-memory-allocator xxhash sdl3 zydis \
+        'ffmpeg[core,avcodec,avformat,swscale,swresample]' protobuf nlohmann-json openssl zlib vulkan-headers \
+        vulkan-loader magic-enum miniupnpc > out/vcpkg.log 2>&1 || { tail -30 out/vcpkg.log >&2; exit 1; }
+    if [[ ! -f gpu/third_party/fsr-vulkan/CMakeLists.txt || ! -f gpu/third_party/imgui/imgui.h ||
+          ! -f gpu/third_party/xbyak/xbyak/xbyak.h ]]; then
+        git submodule update --init --recursive
+    fi
+    for patch in gpu/patches/fsr-vulkan/*.patch; do
+        if ! git -C gpu/third_party/fsr-vulkan apply --reverse --check "$PWD/$patch" 2>/dev/null; then
+            git -C gpu/third_party/fsr-vulkan apply "$PWD/$patch"
+        fi
+    done
+    x64=$deps/x64-osx
+    PKG_CONFIG_PATH=$x64/lib/pkgconfig PKG_CONFIG_LIBDIR=$x64/lib/pkgconfig \
+    cmake -S gpu -B out/gpu-mac -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DBB_PGO=off -DBB_LTO="${BB_LTO:-OFF}" \
+        -DCMAKE_OSX_ARCHITECTURES=x86_64 -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0 -DCMAKE_PREFIX_PATH="$x64;$x64/share" \
+        -DCMAKE_FIND_ROOT_PATH="$x64" -DProtobuf_PROTOC_EXECUTABLE="$deps/arm64-osx/tools/protobuf/protoc" \
+        -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -Wno-dev >/dev/null 2>&1
+    if ! ninja -C out/gpu-mac LBPPC-Game bb-gpu-capabilities > out/gpu-build.log 2>&1; then
+        grep -v '^\[' out/gpu-build.log | grep -v 'no platform load command' | tail -40 >&2
+        echo 'Build failed (full log: out/gpu-build.log)' >&2; exit 1
+    fi
+    # LBPPC-Game finds SDL3 and the Vulkan loader next to itself (@executable_path), and the loader the
+    # KosmicKrisp ICD there too (vk_platform.cpp points VK_DRIVER_FILES at the executable's folder).
+    # Files are replaced by rename, and only when they differ: a library written over in place while a running
+    # game has it mapped is refused by Rosetta afterwards ("Attachment of code signature supplement failed").
+    put() {
+        if ! cmp -s "$1" "$2"; then cp -L "$1" "$2.new" && mv -f "$2.new" "$2"; fi
+    }
+    put out/gpu-mac/LBPPC-Game out/LBPPC-Game
+    put out/gpu-mac/bb-gpu-capabilities out/bb-gpu-capabilities
+    put "$x64/lib/libSDL3.0.dylib" out/libSDL3.0.dylib
+    loader=$(otool -L out/LBPPC-Game | awk '/libvulkan/ {print $1}' | sed 's|@rpath/||')
+    put "$x64/lib/libvulkan.dylib" "out/$loader"
+    put "$x64/lib/libvulkan.dylib" out/libvulkan.dylib
+    put "$x64/lib/libvulkan.dylib" out/libvulkan.1.dylib
+    if [[ ! -f $kosmickrisp/libvulkan_kosmickrisp.dylib ]]; then
+        KOSMICKRISP_DIR=$kosmickrisp packaging/macos/build_kosmickrisp.sh
+    fi
+    put "$kosmickrisp/libvulkan_kosmickrisp.dylib" out/libvulkan_kosmickrisp.dylib
+    put "$kosmickrisp/kosmickrisp_mesa_icd.json" out/kosmickrisp_mesa_icd.json
+    echo "Built $PWD/out/LBPPC-Game (x86-64, macOS)"
+    exit 0
+    ;;
 MINGW*|MSYS*)
     # shellcheck source=msys2-env.sh
     source ./msys2-env.sh

@@ -111,6 +111,8 @@ FRAME_RATES = {'rate60': '60', 'rate120': '120', 'rate0': '0'}  # launcher.json 
 FRAME_RATE_CUSTOM = 'custom'
 # frame_rate_limit when lbppc.ini has no line (scripts/frame_rate_env.py DEFAULT_LIMIT, BbSettings::FrameRateDefault).
 FRAME_RATE_DEFAULT = '60'
+if sys.platform == 'darwin':  # the extra-frame hooks are in the Windows build only (scripts/frame_rate_env.py)
+    FRAME_RATE_LIST, FRAME_RATE_DEFAULT = FRAME_RATE_LIST[:1], '30'
 OPTIONS = [('resolution', N_('Resolution'), RESOLUTIONS,
             N_('Lower runs faster; wider than 16:9 shows more.')),
            ('display', N_('Display mode'), DISPLAY_MODES,
@@ -575,7 +577,7 @@ def open_path(path):
     if os.name == 'nt':
         os.startfile(str(path))  # noqa: S606 - opens the folder or log in Explorer / the text editor
     else:
-        subprocess.Popen(['xdg-open', str(path)], env=host_environment())
+        subprocess.Popen(['open' if sys.platform == 'darwin' else 'xdg-open', str(path)], env=host_environment())
 
 
 def known_players(friends):
@@ -799,7 +801,15 @@ class BetaNotice:
         window.withdraw()
         window.overrideredirect(True)
         window.configure(bg=self.KEY)
-        window.attributes('-transparentcolor', self.KEY)
+        if sys.platform == 'darwin':
+            # macOS Tk has no colour key: the window itself is see-through, the card drawn on it.
+            window.attributes('-transparent', True)
+            window.configure(bg='systemTransparent')
+            # Above the launcher and the shade for good: raise does not order these windows there, and a card
+            # under them still holds the grab, taking every click out of sight.
+            window.attributes('-topmost', True)
+        else:
+            window.attributes('-transparentcolor', self.KEY)
         window.attributes('-alpha', 0.0)
         window.transient(launcher)
         self.scene = scene = Scene(window, self.W, self.H)
@@ -826,6 +836,15 @@ class BetaNotice:
 
     def present(self):
         shade, window, launcher = self.shade, self.window, self.launcher
+        if sys.platform == 'darwin' and not launcher.focus_get():
+            # macOS: a window shown before the program is the active one is never drawn (the first card, at
+            # start): it comes when the launcher is activated.
+            def activated(event):
+                if event.widget is launcher:  # (the launcher's widgets get the event too)
+                    launcher.unbind('<Activate>', binding)
+                    self.present()
+            binding = launcher.bind('<Activate>', activated, add='+')
+            return
         shade.deiconify()
         self.round(shade)
         # Over the launcher explicitly: its title bar shows it again at start (TitleBar.show_in_taskbar), which
@@ -3075,7 +3094,11 @@ class Launcher(tk.Tk):
         env['BB_LANGUAGE'] = self.game_language()
         env['BB_RCAS'] = '0' if self.settings['sharpening'] == 'off' else '1'
         env['BB_RCAS_ATTENUATION'] = str(SHARPENING_ATTENUATION.get(self.settings['sharpening'], 250))
-        if self.settings['latency'] == 'off':
+        if sys.platform == 'darwin':
+            # macOS: no Reflex or Anti-Lag, and KosmicKrisp presents with FIFO only. Paced to the display's 60 Hz
+            # vblank, a frame a little over 33 ms waited for the third one (20 FPS); the 30 FPS limit is a timer.
+            env.update(BB_LOW_LATENCY='off', BB_VBLANK_HZ='0', BB_FPS_LIMIT='30')
+        elif self.settings['latency'] == 'off':
             env.update(BB_LOW_LATENCY='off', BB_VBLANK_HZ='60', BB_FPS_LIMIT='-1')
         else:
             env.update(BB_LOW_LATENCY=self.settings['latency'], BB_VBLANK_HZ='0', BB_FPS_LIMIT='30')

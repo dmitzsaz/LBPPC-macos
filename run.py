@@ -360,6 +360,8 @@ def main(argv):
     OUT.mkdir(parents=True, exist_ok=True)
     clear_download_cache(user)
     with_update = ('--update', update) if update else ()
+    if sys.platform == 'darwin':
+        os.environ.setdefault('BB_LEGACY_CPU', '0')  # link_modules.py: no translation under Rosetta 2 (see below)
     script('prepare.py', game, '--out', OUT, *with_update)
     # The game's own modules (LBP3's FMOD plugins) are linked too; sceKernelLoadStartModule hands them out.
     plugins = sorted(p.name for p in (view / 'gamedata_orbis/spu').glob('*.prx')) if (view / 'gamedata_orbis/spu').is_dir() else []
@@ -430,6 +432,18 @@ def main(argv):
     # executable's globals in 32 bits (a job counter at 0x8012a4d00 was truncated, its jobs' output grew
     # without bound, and every increment corrupted host memory).
     env.setdefault('LBPPC_LOW_BASE', '0x400000')
+    if sys.platform == 'darwin':
+        # macOS (x86-64 under Rosetta 2): the instructions the Legacy CPU profile translates run as they are, and
+        # Rosetta reports them when asked to; the Vulkan driver (KosmicKrisp) is the ICD next to LBPPC-Game.
+        env.setdefault('ROSETTA_ADVERTISE_AVX', '1')
+        env.setdefault('VK_DRIVER_FILES', str(probe.parent / 'kosmickrisp_mesa_icd.json'))
+        # No NVIDIA Reflex or AMD Anti-Lag on Apple GPUs.
+        env.setdefault('BB_LOW_LATENCY', 'off')
+        # NaN shape bounds reached the game's sort (an endless loop or a fault in its collision tree) before the
+        # game threads had the PS4's floating-point state (runtime_thread.c); the guards made for
+        # LBPPC_SIM_DIVIDE that keep the sort keys numbers stay on as a safety net.
+        env.setdefault('LBPPC_SORT_KEYS_FIX', '1')
+        env.setdefault('LBPPC_SPU_NAN_GUARD', '1')
     # A compute shader of LBP3's overwrites render targets' memory as a storage buffer (clears, scratch memory
     # reused for other pictures). By default such a write reaches the images there as on the PS4: what the GPU
     # drew into them is written back to the buffer first, and they reload from it after (BufferWriteImageSync

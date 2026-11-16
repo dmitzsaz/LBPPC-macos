@@ -1,0 +1,819 @@
+diff --git a/src/kosmickrisp/bridge/mtl_compiler.m b/src/kosmickrisp/bridge/mtl_compiler.m
+index f0f6a612ca2..562ebbc5e7f 100644
+--- a/src/kosmickrisp/bridge/mtl_compiler.m
++++ b/src/kosmickrisp/bridge/mtl_compiler.m
+@@ -12,6 +12,9 @@
+ #include <Metal/MTL4LibraryFunctionDescriptor.h>
+ #include <Metal/MTL4RenderPipeline.h>
+ #include <Metal/MTLDevice.h>
++#include <objc/runtime.h>
++
++static char library_cache_key;
+ 
+ /* Compiler */
+ mtl_compiler *
+@@ -27,6 +30,14 @@
+ 
+       if (compiler == nil) {
+          fprintf(stderr, "Failed to create MTL4Compiler: %s\n", [error.localizedDescription UTF8String]);
++      } else {
++         /* Pipeline state variants often reuse identical stage sources. Keep
++          * libraries per compiler/device, with bounded retention. */
++         NSCache *cache = [[NSCache new] autorelease];
++         cache.countLimit = 4096;
++         cache.totalCostLimit = 64 * 1024 * 1024;
++         objc_setAssociatedObject(compiler, &library_cache_key, cache,
++                                  OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+       }
+ 
+       return compiler;
+@@ -43,6 +54,15 @@
+    @autoreleasepool {
+       id<MTL4Compiler> comp = (id<MTL4Compiler>)compiler;
+       NSString *ns_src = [NSString stringWithCString:src encoding:NSASCIIStringEncoding];
++      NSCache *cache = objc_getAssociatedObject(comp, &library_cache_key);
++      NSArray *key = @[ @(msl_version), @(math_mode), @(math_fp_fns), ns_src ];
++      /* Retain under the same lock as insertion: eviction must not release a
++       * library between lookup and returning the owned reference to the caller. */
++      @synchronized (cache) {
++         id<MTLLibrary> cached = [cache objectForKey:key];
++         if (cached != nil)
++            return [cached retain];
++      }
+ 
+       MTLCompileOptions *opts = [[MTLCompileOptions new] autorelease];
+       opts.languageVersion = (MTLLanguageVersion)msl_version;
+@@ -58,6 +78,10 @@
+ 
+       if (lib == nil) {
+          fprintf(stderr, "Failed to create MTLLibrary: %s\n", [error.localizedDescription UTF8String]);
++      } else {
++         @synchronized (cache) {
++            [cache setObject:lib forKey:key cost:strlen(src)];
++         }
+       }
+ 
+       return lib;
+diff --git a/src/kosmickrisp/bridge/mtl_encoder.h b/src/kosmickrisp/bridge/mtl_encoder.h
+index df900fe2298..6294ed88fec 100644
+--- a/src/kosmickrisp/bridge/mtl_encoder.h
++++ b/src/kosmickrisp/bridge/mtl_encoder.h
+@@ -14,7 +14,8 @@
+ /* Common encoder utils */
+ void mtl_end_encoding(void *encoder);
+ void mtl_barrier_after_stages(void *encoder, enum mtl_stages after_stages,
+-                              enum mtl_stages before_queue_stages);
++                              enum mtl_stages before_queue_stages,
++                              enum mtl_visibility_options visibility_options);
+ void mtl_barrier_after_encoder_stages(void *encoder,
+                                       enum mtl_stages after_stages,
+                                       enum mtl_stages before_queue_stages);
+diff --git a/src/kosmickrisp/bridge/mtl_encoder.m b/src/kosmickrisp/bridge/mtl_encoder.m
+index ae7a06a6584..164d99497ed 100644
+--- a/src/kosmickrisp/bridge/mtl_encoder.m
++++ b/src/kosmickrisp/bridge/mtl_encoder.m
+@@ -24,14 +24,13 @@
+ 
+ void
+ mtl_barrier_after_stages(void *encoder, enum mtl_stages after_stages,
+-                         enum mtl_stages before_queue_stages)
++                         enum mtl_stages before_queue_stages,
++                         enum mtl_visibility_options visibility_options)
+ {
+    @autoreleasepool {
+       id<MTL4CommandEncoder> enc = (id<MTL4CommandEncoder>)encoder;
+-      /* TODO_KOSMICKRISP Expose visibility option since resource alias should only be required
+-       * if occlusion queries are used */
+       [enc barrierAfterStages:(MTLStages)after_stages beforeQueueStages:(MTLStages)before_queue_stages
+-           visibilityOptions:MTL4VisibilityOptionResourceAlias];
++           visibilityOptions:(MTL4VisibilityOptions)visibility_options];
+    }
+ }
+ 
+diff --git a/src/kosmickrisp/bridge/mtl_texture.m b/src/kosmickrisp/bridge/mtl_texture.m
+index d19adf02c56..7878957155a 100644
+--- a/src/kosmickrisp/bridge/mtl_texture.m
++++ b/src/kosmickrisp/bridge/mtl_texture.m
+@@ -90,8 +90,11 @@
+                                                       mtl_texture_swizzle(layout->swizzle.alpha));
+       }
+ #if defined(MAC_OS_VERSION_27_0) && __MAC_OS_X_VERSION_MAX_ALLOWED >= MAC_OS_VERSION_27_0
++      /* lbp3: early macOS 27 builds lack -[MTLTextureViewDescriptor setMinLOD:]
++       * even though the SDK declares it; calling it throws. */
+       if (@available(macOS 27, *)) {
+-         desc.minLOD = layout->min_lod_clamp;
++         if ([desc respondsToSelector:@selector(setMinLOD:)])
++            desc.minLOD = layout->min_lod_clamp;
+       }
+ #endif
+       return [tex newTextureViewWithDescriptor:desc];
+diff --git a/src/kosmickrisp/bridge/mtl_types.h b/src/kosmickrisp/bridge/mtl_types.h
+index 26a97944424..4d7871394d4 100644
+--- a/src/kosmickrisp/bridge/mtl_types.h
++++ b/src/kosmickrisp/bridge/mtl_types.h
+@@ -252,6 +252,12 @@ enum mtl_barrier_scope {
+    MTL_BARRIER_SCOPE_RENDER_TARGETS = 1 << 2,
+ };
+ 
++enum mtl_visibility_options {
++   MTL_VISIBILITY_OPTION_NONE = 0,
++   MTL_VISIBILITY_OPTION_DEVICE = 1 << 0,
++   MTL_VISIBILITY_OPTION_RESOURCE_ALIAS = 1 << 1,
++};
++
+ enum mtl_stages {
+    MTL_STAGE_VERTEX = 1 << 0,
+    MTL_STAGE_FRAGMENT = 1 << 1,
+diff --git a/src/kosmickrisp/bridge/stubs/mtl_encoder.c b/src/kosmickrisp/bridge/stubs/mtl_encoder.c
+index 0086502305f..83ee31bd86a 100644
+--- a/src/kosmickrisp/bridge/stubs/mtl_encoder.c
++++ b/src/kosmickrisp/bridge/stubs/mtl_encoder.c
+@@ -14,7 +14,8 @@ mtl_end_encoding(void *encoder)
+ 
+ void
+ mtl_barrier_after_stages(void *encoder, enum mtl_stages after_stages,
+-                         enum mtl_stages before_queue_stages)
++                         enum mtl_stages before_queue_stages,
++                         enum mtl_visibility_options visibility_options)
+ {
+ }
+ 
+diff --git a/src/kosmickrisp/libkk/kk_draws.cl b/src/kosmickrisp/libkk/kk_draws.cl
+index 15ac3a5a506..1a2e98bca0e 100644
+--- a/src/kosmickrisp/libkk/kk_draws.cl
++++ b/src/kosmickrisp/libkk/kk_draws.cl
+@@ -77,13 +77,26 @@ libkk_unroll_geometry(
+    constant uint32_t *in_draw, global uint32_t *out_draw,
+    uint32_t in_draw_stride_el, uint32_t restart_index,
+    uint32_t index_buffer_size_el, uint32_t in_el_size_B,
+-   uint32_t out_el_size_B, uint32_t flatshade_first, uint32_t mode)
++   uint32_t out_el_size_B, uint32_t flatshade_first,
++   uint32_t restart_enabled, uint32_t mode)
+ {
+    uint gid = cl_group_id.x;
+    in_draw += gid * in_draw_stride_el;
+    out_draw += gid * 5;
+ 
+    POLY_DECL_UNROLL_RESTART_SCRATCH(scratch, 1024);
++   local uint fan_scan_scratch[32];
++   local uint fan_segment_start;
++   local uintptr_t fan_out_ptr;
++
++   if (mode == MESA_PRIM_TRIANGLE_FAN && restart_enabled) {
++      poly_unroll_triangle_fan_linear(
++         out_draw, heap, in_draw, index_buffer, index_buffer_size_el,
++         in_el_size_B, out_el_size_B, restart_index, flatshade_first, scratch,
++         fan_scan_scratch, &fan_segment_start, &fan_out_ptr);
++      return;
++   }
++
+    poly_unroll_geometry(out_draw, heap, in_draw, index_buffer,
+                         index_buffer_size_el, in_el_size_B, out_el_size_B,
+                         restart_index, flatshade_first, true, mode, scratch);
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.c b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+index 9ba8a71b726..7c4b07b3edf 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+@@ -1,3 +1,4 @@
++#include <stdlib.h>
+ /*
+  * Copyright © 2022 Collabora Ltd. and Red Hat Inc.
+  * Copyright 2025 LunarG, Inc.
+@@ -60,6 +61,64 @@ kk_cmd_release_resources(struct kk_device *dev, struct kk_cmd_buffer *cmd)
+    util_dynarray_clear(&cmd->ts_stage_map);
+ }
+ 
++static bool
++kk_pre_render_enabled(void)
++{
++   static int enabled = -1;
++   if (enabled < 0) {
++      const char *v = getenv("MESA_KK_PRE_RENDER");
++      enabled = !(v && *v == '0');
++   }
++   return enabled;
++}
++
++/* lbp3: ends the current Metal command buffer, appends it to the segments to
++ * commit, and starts the next one. False when no command buffer or allocator
++ * is available (recording then goes on in the current one). */
++static bool
++kk_next_segment(struct kk_cmd_buffer *cmd)
++{
++   struct kk_cmd_pool *pool = kk_cmd_buffer_pool(cmd);
++   mtl_command_buffer *next = kk_cmd_pool_get_cmd_buf(pool);
++   if (next == NULL)
++      return false;
++   mtl_command_allocator *allocator = kk_cmd_pool_get_allocator(pool);
++   if (allocator == NULL) {
++      kk_cmd_pool_return_cmd_buf(pool, next);
++      return false;
++   }
++
++   mtl_end_command_buffer(cmd->metal.cmd_buf);
++   util_dynarray_append(&cmd->metal.segments, cmd->metal.cmd_buf);
++   kk_cmd_pool_return_allocator(pool, cmd->metal.allocator);
++
++   cmd->metal.cmd_buf = next;
++   cmd->metal.allocator = allocator;
++   mtl_begin_command_buffer(next, allocator);
++   cmd->metal.cmd_buf_used = false;
++   return true;
++}
++
++/* Returns the command buffers taken for segments (not the kept first one). */
++static void
++kk_release_segments(struct kk_cmd_buffer *cmd)
++{
++   struct kk_cmd_pool *pool = kk_cmd_buffer_pool(cmd);
++   bool current_listed = false;
++   util_dynarray_foreach(&cmd->metal.segments, mtl_command_buffer *, cb) {
++      if (*cb == cmd->metal.cmd_buf)
++         current_listed = true;
++      if (*cb != cmd->metal.first_cmd_buf)
++         kk_cmd_pool_return_cmd_buf(pool, *cb);
++   }
++   if (!current_listed && cmd->metal.cmd_buf &&
++       cmd->metal.cmd_buf != cmd->metal.first_cmd_buf)
++      kk_cmd_pool_return_cmd_buf(pool, cmd->metal.cmd_buf);
++   util_dynarray_clear(&cmd->metal.segments);
++   cmd->metal.cmd_buf = cmd->metal.first_cmd_buf;
++   cmd->metal.cmd_buf_used = false;
++}
++
+ /* Ends Metal command buffer recording and returns allocator to pool for reuse */
+ static void
+ end_recording(struct kk_cmd_buffer *cmd)
+@@ -69,6 +128,7 @@ end_recording(struct kk_cmd_buffer *cmd)
+ 
+    cs_end(cmd);
+    mtl_end_command_buffer(cmd->metal.cmd_buf);
++   util_dynarray_append(&cmd->metal.segments, cmd->metal.cmd_buf);
+    kk_cmd_pool_return_allocator(kk_cmd_buffer_pool(cmd), cmd->metal.allocator);
+    cmd->metal.allocator = NULL;
+ }
+@@ -85,9 +145,12 @@ kk_destroy_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer)
+ 
+    /* Ensure closed command buffer for safe returns to pool */
+    end_recording(cmd);
+-   if (cmd->metal.cmd_buf)
+-      kk_cmd_pool_return_cmd_buf(pool, cmd->metal.cmd_buf);
++   kk_release_segments(cmd);
++   if (cmd->metal.first_cmd_buf)
++      kk_cmd_pool_return_cmd_buf(pool, cmd->metal.first_cmd_buf);
+    cmd->metal.cmd_buf = NULL;
++   cmd->metal.first_cmd_buf = NULL;
++   util_dynarray_fini(&cmd->metal.segments);
+ 
+    mtl_release(cmd->argument_table);
+ 
+@@ -131,6 +194,7 @@ kk_create_cmd_buffer(struct vk_command_pool *vk_pool,
+    cmd->ts_resolves = UTIL_DYNARRAY_INIT;
+    cmd->ts_stage_map = UTIL_DYNARRAY_INIT;
+    cmd->post_render_writes = UTIL_DYNARRAY_INIT;
++   cmd->metal.segments = UTIL_DYNARRAY_INIT;
+ 
+    {
+       mtl_argument_table_descriptor *desc = mtl_new_argument_table_descriptor();
+@@ -165,6 +229,7 @@ kk_reset_cmd_buffer_internal(struct kk_cmd_buffer *cmd)
+ 
+    /* Ensure closed command buffer so we can start it again */
+    end_recording(cmd);
++   kk_release_segments(cmd);
+    kk_cmd_release_resources(dev, cmd);
+ 
+    cmd->uploader.bo = NULL;
+@@ -172,6 +237,7 @@ kk_reset_cmd_buffer_internal(struct kk_cmd_buffer *cmd)
+ 
+    memset(&cmd->state, 0, sizeof(cmd->state));
+    cmd->uses_heap = false;
++   cmd->uses_occlusion_queries = false;
+ }
+ 
+ static void
+@@ -202,8 +268,8 @@ kk_BeginCommandBuffer(VkCommandBuffer commandBuffer,
+ 
+    /* If this is the first time starting the command buffer allocate Metal
+     * resources */
+-   if (cmd->metal.cmd_buf == NULL) {
+-      cmd->metal.cmd_buf = kk_cmd_pool_get_cmd_buf(pool);
++   if (cmd->metal.first_cmd_buf == NULL) {
++      cmd->metal.first_cmd_buf = cmd->metal.cmd_buf = kk_cmd_pool_get_cmd_buf(pool);
+ 
+       if (cmd->metal.cmd_buf == NULL)
+          goto fail_cmd;
+@@ -226,12 +292,13 @@ kk_BeginCommandBuffer(VkCommandBuffer commandBuffer,
+          goto fail_allocator;
+    }
+    mtl_begin_command_buffer(cmd->metal.cmd_buf, cmd->metal.allocator);
++   cmd->metal.cmd_buf_used = false;
+ 
+    return VK_SUCCESS;
+ 
+ fail_allocator:
+    kk_cmd_pool_return_cmd_buf(kk_cmd_buffer_pool(cmd), cmd->metal.cmd_buf);
+-   cmd->metal.cmd_buf = NULL;
++   cmd->metal.cmd_buf = cmd->metal.first_cmd_buf = NULL;
+ fail_cmd:
+    return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+ }
+@@ -262,6 +329,7 @@ kk_encoder_update_debug(struct kk_cmd_buffer *cmd, mtl_command_encoder *encoder)
+ void
+ cs_start_render(struct kk_cmd_buffer *cmd)
+ {
++
+    struct kk_graphics_state *state = &cmd->state.gfx;
+    uint32_t view_mask = state->render.view_mask;
+    assert(state->render_pass_descriptor);
+@@ -269,6 +337,12 @@ cs_start_render(struct kk_cmd_buffer *cmd)
+    /* Ensure no other active encoder, aka compute */
+    cs_end(cmd);
+ 
++   /* lbp3: the render pass begins a command buffer, so that compute it needs
++    * can go in a command buffer committed right before it. */
++   cmd->metal.pre_allowed = kk_pre_render_enabled() &&
++                            (!cmd->metal.cmd_buf_used || kk_next_segment(cmd));
++   cmd->metal.cmd_buf_used = true;
++
+    cmd->metal.render = mtl_new_render_command_encoder_with_descriptor(
+       cmd->metal.cmd_buf, state->render_pass_descriptor);
+ 
+@@ -315,6 +389,37 @@ cs_get_render(struct kk_cmd_buffer *cmd)
+ mtl_compute_encoder *
+ cs_get_compute(struct kk_cmd_buffer *cmd)
+ {
++   /* lbp3: compute a draw needs mid render pass runs ahead of the pass. */
++   if (cmd->metal.render && cmd->metal.pre_allowed) {
++      if (cmd->metal.pre_compute == NULL) {
++         struct kk_cmd_pool *pool = kk_cmd_buffer_pool(cmd);
++         if (cmd->metal.pre_cmd_buf == NULL) {
++            mtl_command_buffer *pre = kk_cmd_pool_get_cmd_buf(pool);
++            mtl_command_allocator *allocator =
++               pre ? kk_cmd_pool_get_allocator(pool) : NULL;
++            if (allocator) {
++               mtl_begin_command_buffer(pre, allocator);
++               /* Before the render pass's own command buffer (the current
++                * one, appended to the segments when it ends). */
++               util_dynarray_append(&cmd->metal.segments, pre);
++               cmd->metal.pre_cmd_buf = pre;
++               cmd->metal.pre_allocator = allocator;
++            } else if (pre) {
++               kk_cmd_pool_return_cmd_buf(pool, pre);
++            }
++         }
++         if (cmd->metal.pre_cmd_buf) {
++            cmd->metal.pre_compute =
++               mtl_new_compute_command_encoder(cmd->metal.pre_cmd_buf);
++            mtl_compute_set_argument_table(cmd->metal.pre_compute,
++                                           cmd->argument_table);
++            kk_encoder_update_debug(cmd, cmd->metal.pre_compute);
++         }
++      }
++      if (cmd->metal.pre_compute)
++         return cmd->metal.pre_compute;
++   }
++
+    /* If we are inside render, we need to force a restart later */
+    if (cmd->metal.render) {
+       kk_apply_attachment_store_ops(cmd, true);
+@@ -324,6 +429,7 @@ cs_get_compute(struct kk_cmd_buffer *cmd)
+    }
+ 
+    if (cmd->metal.compute == NULL) {
++      cmd->metal.cmd_buf_used = true;
+       cmd->metal.compute = mtl_new_compute_command_encoder(cmd->metal.cmd_buf);
+       mtl_compute_set_argument_table(cmd->metal.compute, cmd->argument_table);
+       kk_encoder_update_debug(cmd, cmd->metal.compute);
+@@ -335,8 +441,13 @@ cs_get_compute(struct kk_cmd_buffer *cmd)
+ static void
+ end_encoder(struct kk_cmd_buffer *cmd, mtl_command_encoder *encoder)
+ {
+-   /* TODO_KOSMICKRISP This is probably overkill */
+-   mtl_barrier_after_stages(encoder, MTL_STAGE_ALL, MTL_STAGE_ALL);
++   /* lbp3: ResourceAlias is required for Metal's aliased visibility-result
++    * storage. Ordinary command buffers only need device-visible writes; the
++    * stronger alias coherence point is measurably expensive on Metal 4. */
++   const enum mtl_visibility_options visibility =
++      cmd->uses_occlusion_queries ? MTL_VISIBILITY_OPTION_RESOURCE_ALIAS
++                                  : MTL_VISIBILITY_OPTION_DEVICE;
++   mtl_barrier_after_stages(encoder, MTL_STAGE_ALL, MTL_STAGE_ALL, visibility);
+    mtl_end_encoding(encoder);
+    mtl_release(encoder);
+ 
+@@ -384,6 +495,23 @@ cs_end(struct kk_cmd_buffer *cmd)
+       end_encoder(cmd, cmd->metal.compute);
+       cmd->metal.compute = NULL;
+    }
++
++   /* lbp3: the render pass's compute ahead of it is complete. */
++   if (cmd->metal.pre_compute) {
++      mtl_barrier_after_stages(cmd->metal.pre_compute, MTL_STAGE_ALL,
++                               MTL_STAGE_ALL, MTL_VISIBILITY_OPTION_DEVICE);
++      mtl_end_encoding(cmd->metal.pre_compute);
++      mtl_release(cmd->metal.pre_compute);
++      cmd->metal.pre_compute = NULL;
++   }
++   if (cmd->metal.pre_cmd_buf) {
++      mtl_end_command_buffer(cmd->metal.pre_cmd_buf);
++      kk_cmd_pool_return_allocator(kk_cmd_buffer_pool(cmd),
++                                   cmd->metal.pre_allocator);
++      cmd->metal.pre_cmd_buf = NULL;
++      cmd->metal.pre_allocator = NULL;
++   }
++   cmd->metal.pre_allowed = false;
+ }
+ 
+ void
+@@ -1096,9 +1224,7 @@ kk_CmdBeginDebugUtilsLabelEXT(VkCommandBuffer _commandBuffer,
+       mtl_encoder_push_debug_group(cmd->metal.render, pLabelInfo->pLabelName);
+    else if (cmd->metal.compute)
+       mtl_encoder_push_debug_group(cmd->metal.compute, pLabelInfo->pLabelName);
+-   else
+-      mtl_command_buffer_push_debug_group(cmd->metal.cmd_buf,
+-                                          pLabelInfo->pLabelName);
++   /* lbp3: not on the command buffer: a group could span segments. */
+ }
+ 
+ VKAPI_ATTR void VKAPI_CALL
+@@ -1111,8 +1237,7 @@ kk_CmdEndDebugUtilsLabelEXT(VkCommandBuffer _commandBuffer)
+       mtl_encoder_pop_debug_group(cmd->metal.render);
+    else if (cmd->metal.compute)
+       mtl_encoder_pop_debug_group(cmd->metal.compute);
+-   else
+-      mtl_command_buffer_pop_debug_group(cmd->metal.cmd_buf);
++   /* lbp3: not on the command buffer (see kk_CmdBeginDebugUtilsLabelEXT). */
+ }
+ 
+ VKAPI_ATTR void VKAPI_CALL
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.h b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+index 20e585458b8..495af8d66b8 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.h
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+@@ -242,6 +242,20 @@ struct kk_cmd_buffer {
+       mtl_command_buffer *cmd_buf;
+       mtl_render_encoder *render;
+       mtl_compute_encoder *compute;
++
++      /* lbp3: each render pass starts a Metal command buffer of its own, and
++       * compute a draw needs mid render pass (tessellation, geometry shader
++       * and unroll emulation) goes to a "pre" command buffer committed just
++       * before it, as KosmicKrisp did before one MTL4CommandBuffer per
++       * VkCommandBuffer: ending the render encoder for it costs a tile store
++       * and load of every attachment. MESA_KK_PRE_RENDER=0 turns it off. */
++      mtl_command_buffer *first_cmd_buf; /* kept across recordings */
++      struct util_dynarray segments;     /* mtl_command_buffer *, commit order */
++      bool cmd_buf_used;                 /* cmd_buf has encoders */
++      bool pre_allowed;                  /* render pass begins its cmd_buf */
++      mtl_command_buffer *pre_cmd_buf;
++      mtl_command_allocator *pre_allocator;
++      mtl_compute_encoder *pre_compute;
+    } metal;
+    /* Pending timestamp resolves (struct kk_ts_resolve), flushed at cs_end. */
+    struct util_dynarray ts_resolves;
+@@ -279,6 +293,10 @@ struct kk_cmd_buffer {
+    /* Metal command buffers are single-shot: a resubmission must re-record
+     * by replaying the enqueued commands (see rerecord_cmd_buffer). */
+    bool submitted;
++
++   /* lbp3: ResourceAlias visibility is only needed when an occlusion query
++    * records results into Metal's aliased visibility-result storage. */
++   bool uses_occlusion_queries;
+ };
+ 
+ VK_DEFINE_HANDLE_CASTS(kk_cmd_buffer, vk.base, VkCommandBuffer,
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_draw.c b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+index 126f94bc100..a3080cdfb71 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_draw.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+@@ -1059,8 +1059,11 @@ kk_heap(struct kk_cmd_buffer *cmd)
+        * since this path is only taken by tessellation, GS and unroll, which
+        * already force a compute encoder break */
+       mtl_compute_encoder *encoder = cs_get_compute(cmd);
+-      kk_cmd_write(cmd, (struct libkk_imm_write){
+-                           addr + offsetof(struct poly_heap, bottom), 0});
++      /* lbp3: written now, in the compute ahead of the render pass (a write
++       * queued for the end of the render pass would come after the heap's
++       * first allocations). */
++      libkk_write_u32(cmd, kk_grid_1d(1), true,
++                      addr + offsetof(struct poly_heap, bottom), 0);
+ 
+       /* Ensure heap is set to 0 before we allocate anything. */
+       mtl_barrier_after_encoder_stages(encoder, MTL_STAGE_DISPATCH,
+@@ -1672,6 +1675,7 @@ kk_unroll_geometry(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
+       .in_el_size_B = data->index_buffer_el_size_B,
+       .out_el_size_B = 4u,
+       .flatshade_first = data->flatshade_first,
++      .restart_enabled = data->restart && data->indexed,
+       .mode = data->prim,
+    };
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_pool.c b/src/kosmickrisp/vulkan/kk_cmd_pool.c
+index e2c2fc81d2f..603a997d4ee 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_pool.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_pool.c
+@@ -51,6 +51,7 @@ kk_cmd_pool_destroy_bos(struct kk_cmd_pool *pool)
+       kk_cmd_bo_destroy(pool, bo);
+ 
+    list_inithead(&pool->free_bos);
++   pool->num_free_bos = 0;
+ }
+ 
+ VkResult
+@@ -76,7 +77,7 @@ kk_cmd_pool_free_bo_list(struct kk_cmd_pool *pool, struct list_head *bos)
+ {
+    list_for_each_entry_safe(struct kk_cmd_bo, bo, bos, link) {
+       list_del(&bo->link);
+-      if (pool->num_free_bos > KK_CMD_POOL_BO_MAX) {
++      if (pool->num_free_bos >= KK_CMD_POOL_BO_MAX) {
+          kk_cmd_bo_destroy(pool, bo);
+       } else {
+          list_addtail(&bo->link, &pool->free_bos);
+@@ -148,6 +149,7 @@ kk_CreateCommandPool(VkDevice _device,
+    pool->metal.free_cmd_bufs = UTIL_DYNARRAY_INIT;
+ 
+    list_inithead(&pool->free_bos);
++   pool->num_free_bos = 0;
+ 
+    *pCmdPool = kk_cmd_pool_to_handle(pool);
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_device_memory.c b/src/kosmickrisp/vulkan/kk_device_memory.c
+index 797175ef4b9..aa1880828cf 100644
+--- a/src/kosmickrisp/vulkan/kk_device_memory.c
++++ b/src/kosmickrisp/vulkan/kk_device_memory.c
+@@ -135,6 +135,15 @@ kk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
+           * only be usable for buffers */
+          mem->bo->map = mtl_new_buffer_with_bytes_no_copy(
+             dev->mtl_handle, host_info->pHostPointer, mem->vk.size);
++         if (mem->bo->map == NULL) {
++            result = vk_errorf(&dev->vk.base, VK_ERROR_INVALID_EXTERNAL_HANDLE,
++                               "Metal rejected imported host pointer %p "
++                               "with size 0x%" PRIx64,
++                               host_info->pHostPointer, mem->vk.size);
++            FREE(mem->bo);
++            mem->bo = NULL;
++            goto fail_alloc;
++         }
+          mem->bo->size_B = mtl_buffer_get_length(mem->bo->map);
+          kk_device_add_buffer_to_residency_set(dev, mem->bo->map);
+       }
+diff --git a/src/kosmickrisp/vulkan/kk_query_pool.c b/src/kosmickrisp/vulkan/kk_query_pool.c
+index 104d73d7279..dd56e10e233 100644
+--- a/src/kosmickrisp/vulkan/kk_query_pool.c
++++ b/src/kosmickrisp/vulkan/kk_query_pool.c
+@@ -438,6 +438,7 @@ kk_CmdBeginQuery(VkCommandBuffer commandBuffer, VkQueryPool queryPool,
+ {
+    VK_FROM_HANDLE(kk_cmd_buffer, cmd, commandBuffer);
+    VK_FROM_HANDLE(kk_query_pool, pool, queryPool);
++   cmd->uses_occlusion_queries = true;
+    cmd->state.gfx.occlusion.mode = flags & VK_QUERY_CONTROL_PRECISE_BIT
+                                       ? MTL_VISIBILITY_RESULT_MODE_COUNTING
+                                       : MTL_VISIBILITY_RESULT_MODE_BOOLEAN;
+diff --git a/src/kosmickrisp/vulkan/kk_queue.c b/src/kosmickrisp/vulkan/kk_queue.c
+index 5509318ffa0..4f225fa9c9f 100644
+--- a/src/kosmickrisp/vulkan/kk_queue.c
++++ b/src/kosmickrisp/vulkan/kk_queue.c
+@@ -86,7 +86,9 @@ rerecord_commit_callback(struct mtl_feedback_data *data)
+ static bool
+ kk_cmd_buffer_has_work(struct kk_cmd_buffer *cmd)
+ {
+-   return cmd->metal.cmd_buf;
++   /* lbp3: the Metal command buffers recorded, in commit order. */
++   return util_dynarray_num_elements(&cmd->metal.segments,
++                                     mtl_command_buffer *) > 0u;
+ }
+ 
+ static void
+@@ -98,8 +100,10 @@ kk_queue_commit(struct kk_queue *queue, struct kk_cmd_buffer *cmd,
+    mtl_commit_options *options = mtl_new_commit_options();
+    mtl_commit_options_add_feedback_handler(options, callback, user_data);
+ 
+-   mtl_command_queue_commit(queue->mtl_handle, &cmd->metal.cmd_buf, 1u,
+-                            options);
++   mtl_command_queue_commit(
++      queue->mtl_handle, util_dynarray_begin(&cmd->metal.segments),
++      util_dynarray_num_elements(&cmd->metal.segments, mtl_command_buffer *),
++      options);
+    mtl_release(options);
+ }
+ 
+diff --git a/src/poly/cl/restart.h b/src/poly/cl/restart.h
+index 76ec4d745d5..61553f7c89d 100644
+--- a/src/poly/cl/restart.h
++++ b/src/poly/cl/restart.h
+@@ -126,6 +126,77 @@ poly_work_group_first_true(bool cond, local void *scratch)
+    return num_sg * sg_size;
+ }
+ 
++static inline uint
++poly_ballot_word(uint4 ballot, uint word)
++{
++   if (word == 0)
++      return ballot.x;
++   if (word == 1)
++      return ballot.y;
++   if (word == 2)
++      return ballot.z;
++   return ballot.w;
++}
++
++/* Return the last set lane at or below max_lane, or UINT32_MAX when empty. */
++static inline uint
++poly_ballot_find_msb_upto(uint4 ballot, uint max_lane)
++{
++   int word = max_lane >> 5;
++   uint bit = max_lane & 31;
++
++   for (; word >= 0; --word) {
++      uint value = poly_ballot_word(ballot, word);
++      if (bit != 31)
++         value &= (1u << (bit + 1)) - 1u;
++
++      if (value)
++         return (word * 32) + (31 - clz(value));
++
++      bit = 31;
++   }
++
++   return UINT32_MAX;
++}
++
++/*
++ * Return the first source position in the current restart-delimited segment.
++ * Unlike poly_work_group_first_true(), this performs a fixed amount of work
++ * for a whole tile. Restart-dense streams therefore cost O(input count), not
++ * O(restart count * workgroup size).
++ */
++static inline uint
++poly_work_group_segment_start(bool restart, uint tile_base,
++                              uint carried_segment_start,
++                              local void *scratch)
++{
++   const uint sg_size = get_sub_group_size();
++   const uint sg_id = get_sub_group_id();
++   const uint lane = get_sub_group_local_id();
++
++   uint4 ballot = sub_group_ballot(restart);
++
++   /* Do not overwrite ballot storage until every subgroup has finished the
++    * previous tile, then publish one complete ballot per subgroup. */
++   barrier(CLK_LOCAL_MEM_FENCE);
++   if (lane == 0)
++      poly_store_local_ballot_arr(scratch, sg_id, ballot);
++   barrier(CLK_LOCAL_MEM_FENCE);
++
++   int search_sg = sg_id;
++   uint latest_lane = poly_ballot_find_msb_upto(ballot, lane);
++   while (latest_lane == UINT32_MAX && search_sg > 0) {
++      --search_sg;
++      ballot = poly_load_local_ballot_arr(scratch, search_sg);
++      latest_lane = poly_ballot_find_msb_upto(ballot, sg_size - 1);
++   }
++
++   if (latest_lane == UINT32_MAX)
++      return carried_segment_start;
++
++   return tile_base + (search_sg * sg_size) + latest_lane + 1;
++}
++
+ /*
+  * When unrolling the index buffer for a draw, we translate the old indirect
+  * draws to new indirect draws. This routine allocates the new index buffer and
+@@ -163,6 +234,138 @@ poly_setup_unroll_for_draw(global struct poly_heap *heap,
+    return (global uchar *)heap->base + old_heap_bottom_B;
+ }
+ 
++/*
++ * Restart-aware TriangleFan conversion with cost bounded by input length.
++ *
++ * The first pass classifies each source index by the most recent restart,
++ * counts valid triangles, and allocates the exact output size. Empty streams
++ * publish a zero indirect count without consuming generated-geometry heap.
++ * The second pass repeats the classification and emits compact triangles.
++ */
++static inline void
++poly_unroll_triangle_fan_linear(global uint32_t *out_draw,
++                                global struct poly_heap *heap,
++                                constant uint *in_draw,
++                                uint64_t index_buffer,
++                                uint32_t index_buffer_range_el,
++                                uint32_t in_index_size_B,
++                                uint32_t out_index_size_B,
++                                uint32_t restart_index,
++                                uint32_t flatshade_first,
++                                local void *ballot_scratch,
++                                local uint *scan_scratch,
++                                local uint *shared_segment_start,
++                                local uintptr_t *shared_out_ptr)
++{
++   const uint tid = cl_local_id.x;
++   const uint wg_size = cl_local_size.x;
++   const uint count = in_draw[0];
++
++   const uintptr_t in_ptr = (uintptr_t)(poly_index_buffer(
++      index_buffer, index_buffer_range_el, in_draw[2], in_index_size_B));
++   const uint in_range_el = poly_index_buffer_range_el(
++      index_buffer_range_el, in_draw[2]);
++
++   if (tid == 0) {
++      const uint vertex_offset_idx = in_index_size_B > 0 ? 3 : 2;
++      out_draw[0] = 0;
++      out_draw[1] = in_draw[1];
++      out_draw[2] = 0;
++      out_draw[3] = in_draw[vertex_offset_idx];
++      out_draw[4] = in_draw[vertex_offset_idx + 1];
++      *shared_segment_start = 0;
++      *shared_out_ptr = 0;
++   }
++   barrier(CLK_LOCAL_MEM_FENCE);
++
++   uint carried_segment_start = 0;
++   uint triangle_count = 0;
++   for (uint tile_base = 0; tile_base < count; tile_base += wg_size) {
++      const uint source_pos = tile_base + tid;
++      const bool in_bounds = source_pos < count;
++      const uint value = in_bounds
++                            ? poly_load_index(in_ptr, in_range_el, source_pos,
++                                              in_index_size_B)
++                            : 0;
++      const bool restart = in_bounds && value == restart_index;
++      const uint segment_start = poly_work_group_segment_start(
++         restart, tile_base, carried_segment_start, ballot_scratch);
++      const bool valid = in_bounds && !restart &&
++                         source_pos >= segment_start &&
++                         source_pos - segment_start >= 2;
++
++      const uint2 scan = poly_work_group_scan_inclusive_add(valid, scan_scratch);
++      triangle_count += scan.y;
++
++      if (tid == wg_size - 1)
++         *shared_segment_start = segment_start;
++      barrier(CLK_LOCAL_MEM_FENCE);
++      carried_segment_start = *shared_segment_start;
++   }
++
++   if (tid == 0) {
++      out_draw[0] = triangle_count * 3;
++      if (triangle_count) {
++         const uint alloc_size = triangle_count * 3 * out_index_size_B;
++         const uint out_offset = poly_heap_alloc_offs(heap, alloc_size, 16);
++         out_draw[2] = out_offset / out_index_size_B;
++         *shared_out_ptr = (uintptr_t)((global uchar *)heap->base + out_offset);
++      }
++      *shared_segment_start = 0;
++   }
++   barrier(CLK_LOCAL_MEM_FENCE);
++
++   if (triangle_count == 0)
++      return;
++
++   const uintptr_t out_ptr = *shared_out_ptr;
++   carried_segment_start = 0;
++   uint output_triangle_base = 0;
++   for (uint tile_base = 0; tile_base < count; tile_base += wg_size) {
++      const uint source_pos = tile_base + tid;
++      const bool in_bounds = source_pos < count;
++      const uint current = in_bounds
++                              ? poly_load_index(in_ptr, in_range_el, source_pos,
++                                                in_index_size_B)
++                              : 0;
++      const bool restart = in_bounds && current == restart_index;
++      const uint segment_start = poly_work_group_segment_start(
++         restart, tile_base, carried_segment_start, ballot_scratch);
++      const bool valid = in_bounds && !restart &&
++                         source_pos >= segment_start &&
++                         source_pos - segment_start >= 2;
++
++      const uint2 scan = poly_work_group_scan_inclusive_add(valid, scan_scratch);
++      if (valid) {
++         const uint anchor = poly_load_index(in_ptr, in_range_el, segment_start,
++                                             in_index_size_B);
++         const uint previous = poly_load_index(in_ptr, in_range_el, source_pos - 1,
++                                               in_index_size_B);
++         const uint output = (output_triangle_base + scan.x - 1) * 3;
++
++         if (flatshade_first) {
++            /* Vulkan first-provoking fan: (previous, current, anchor). */
++            poly_store_index(out_ptr, out_index_size_B, output + 0, previous);
++            poly_store_index(out_ptr, out_index_size_B, output + 1, current);
++            poly_store_index(out_ptr, out_index_size_B, output + 2, anchor);
++         } else {
++            /* Metal is first-provoking. Rotate (anchor, previous, current) to
++             * (current, anchor, previous), preserving winding while making the
++             * original last vertex provoking. */
++            poly_store_index(out_ptr, out_index_size_B, output + 0, current);
++            poly_store_index(out_ptr, out_index_size_B, output + 1, anchor);
++            poly_store_index(out_ptr, out_index_size_B, output + 2, previous);
++         }
++      }
++
++      output_triangle_base += scan.y;
++      if (tid == wg_size - 1)
++         *shared_segment_start = segment_start;
++      barrier(CLK_LOCAL_MEM_FENCE);
++      carried_segment_start = *shared_segment_start;
++   }
++}
++
+ static inline void
+ poly_unroll_geometry(global uint32_t *out_draw,
+                      global struct poly_heap *heap,

@@ -196,8 +196,13 @@ struct Values {
     /// Anything but 30 at start makes run.py install their 60 fps hooks (LBPPC_60FPS); then the limit changes live.
     /// LBPPC_FRAME_RATE_LIMIT overrides it for a session (run.py sets it: a tester's value, the slow-PC rule, or 30
     /// online with LBPPC_60FPS_ONLINE=0).
+#ifdef __APPLE__ // lbppc: the extra-frame hooks are in the Windows build only (src/runtime_lbp3_60fps.c)
+    std::atomic<int> frame_rate_limit{30};
+    int startup_frame_rate_limit = 30;
+#else
     std::atomic<int> frame_rate_limit{60};
     int startup_frame_rate_limit = 60;
+#endif
     /// Set by the runtime (src/runtime_lbp3_60fps.c): Lbp3FpsStatus, and whether a rate change applies at once.
     std::atomic<int> lbp3_60fps_status{0};
     std::atomic<bool> frame_rate_live{false};
@@ -301,7 +306,11 @@ enum Lbp3FpsStatus { Lbp3FpsNotInstalled, Lbp3FpsActive, Lbp3FpsFallback, Lbp3Fp
 inline constexpr int FrameRateOriginal = 30, FrameRateMatchDisplay = 0, FrameRateUnlimited = -1, FrameRateMax = 1000;
 /// frame_rate_limit when lbppc.ini has no line (since 0.2.0; scripts/frame_rate_env.py DEFAULT_LIMIT). An explicit
 /// frame_rate_limit=30 stays 30.
+#ifdef __APPLE__
+inline constexpr int FrameRateDefault = 30;
+#else
 inline constexpr int FrameRateDefault = 60;
+#endif
 /// A frame_rate_limit value as stored: 30, 31..1000, 0 or -1 (below 30 -> 30, above 1000 -> 1000, other negatives -> -1).
 inline int NormalizeFrameRateLimit(int limit) {
     return limit == 0 ? 0 : limit < 0 ? -1 : limit < 30 ? 30 : limit > FrameRateMax ? FrameRateMax : limit;

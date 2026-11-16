@@ -7,6 +7,7 @@ analog_deadzone, stick_* settings, hotkeys, outputs the page does not show) is k
 The names are the parser's own (tests/test_launcher_input.py checks them against runtime_input_config.c).
 """
 from pathlib import Path
+import sys
 
 # Keyboard keys, as runtime_input_config.c's kKeyNames.
 KEY_NAMES = (
@@ -33,7 +34,7 @@ PAD_NAMES = PAD_BUTTONS + PAD_HALF_AXES + ['axis_left_x', 'axis_left_y', 'axis_r
 from i18n import N_  # noqa: E402
 
 # Keys the game keeps for itself (runtime_input_config.c: the menu key, F9 recording) and the hotkeys' defaults.
-RESERVED_KEYS = {'insert': N_('opens the in-game menu'), 'f9': N_('records input'), 'f7': N_('captures the mouse'),
+RESERVED_KEYS = {('escape' if sys.platform == 'darwin' else 'insert'): N_('opens the in-game menu'), 'f9': N_('records input'), 'f7': N_('captures the mouse'),
                  'f8': N_('reloads the controls')}
 
 # The actions the page shows: (output, label, what it does in LittleBigPlanet 3 where known).

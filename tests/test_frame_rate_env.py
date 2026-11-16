@@ -9,6 +9,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import frame_rate_env  # noqa: E402
 
 
+MAC = sys.platform == 'darwin'
+
+
+@unittest.skipIf(MAC, 'macOS: no extra frames (MacTest)')
 class FrameRateEnvTest(unittest.TestCase):
     def ini(self, text):
         folder = tempfile.TemporaryDirectory()
@@ -243,6 +247,20 @@ class FrameRateEnvTest(unittest.TestCase):
         self.history(ini, 'gpu_id=\nwindows=20\nsteps_per_s=11.8\n')
         env = {'LBPPC_60FPS_SLOW_START': '1', 'LBPPC_FRAME_RATE_LIMIT': '60'}
         self.assertIn('extra frames on', frame_rate_env.apply(env, ini))
+
+
+@unittest.skipUnless(MAC, 'macOS only')
+class MacTest(unittest.TestCase):
+    def test_no_extra_frames(self):
+        # lbppc: the extra-frame hooks are in the Windows build only: any limit keeps LBPPC's 30 FPS pacing.
+        with tempfile.TemporaryDirectory() as folder:
+            for text in ('', 'frame_rate_limit=60\n', 'frame_rate_limit=-1\n'):
+                ini = Path(folder) / 'lbppc.ini'
+                ini.write_text(text, encoding='utf-8')
+                env = {}
+                frame_rate_env.session(env, ini)
+                self.assertNotIn('LBPPC_60FPS', env)
+                self.assertEqual((env['BB_VBLANK_HZ'], env['BB_FPS_LIMIT']), ('0', '30'))
 
 
 if __name__ == '__main__':
