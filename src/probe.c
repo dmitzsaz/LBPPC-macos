@@ -1353,6 +1353,9 @@ static DWORD WINAPI quit_menu_thread(void *unused) {
 }
 static ABI const uint16_t *quit_menu_translate(int32_t key) {
     static const uint16_t label[]=u"Quit Game", confirm[]=u"Press again to quit", empty[]=u"";
+    /* The PC section of the Settings screen (scripts/settings_menu.py) asks through the same lookup. */
+    const uint16_t *pc_settings=bbgpu_settings_menu_text(key);
+    if (pc_settings) return pc_settings;
     const LONG64 now=(LONG64)GetTickCount64();
     if (key==QUIT_LABEL) return quit_armed_until>now ? confirm : label;
     if (key!=QUIT_ACTION) return quit_menu_lookup(key);
