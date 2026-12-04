@@ -11,12 +11,17 @@
 
 #include "lbppc_markers.h"
 #include <atomic>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <string>
 #include <vector>
+
+namespace Vulkan {
+extern std::atomic<std::uint64_t> g_lbppc_compile_ns_total; // vk_pipeline_cache.cpp
+}
 
 #include "../lbp3gpu.h"
 #include "../../src/record_pad.h"
@@ -162,6 +167,9 @@ int lbp3gpu_last_flip(int* handle, int* index, int64_t* arg) {
     *index = g_lbp3_last_flip_index.load();
     *arg = g_lbp3_last_flip_arg.load();
     return *handle >= 0 && *index >= 0;
+}
+double lbp3gpu_compile_ms_total(void) {
+    return double(Vulkan::g_lbppc_compile_ns_total.load(std::memory_order_relaxed)) / 1e6;
 }
 void lbp3gpu_extra_pass(int on) {
     LbppcMarkers::SetExtraPass(on != 0);

@@ -7984,6 +7984,13 @@ static ABI uint64_t lbp3_main_flip(int arg) {
     if (had_mid && last_real_flip_ms) /* the measured frame time (ms) spans the pass, as at 30 fps: its
                                          * reader, the lateness test at 0x254077, keeps its meaning */
         *(volatile float *)(uintptr_t)GADDR(D_FRAME_DT) = (float)(t - last_real_flip_ms);
+    /* lbppc: the GPU command thread's shader/pipeline compiles during this pass: a pass they made late is a
+     * one-off hitch, not a scene too heavy for the extra frame (an M5 in Shake, Rattle & Roll: 6 passes of
+     * 40-60 ms while compiling made 30 fps fallbacks of up to 4 s, doubling on each retry). */
+    static double compile_ms_seen;
+    const double compile_now = lbp3gpu_compile_ms_total();
+    const double pass_compile_ms = compile_now - compile_ms_seen;
+    compile_ms_seen = compile_now;
     if (had_mid && adapt == 3 && last_real_flip_ms) {
         /* F34: one pass a vblank late (50 ms) is the common case in heavy scenes (GPU command thread
          * saturated); F05's "two in a row -> 1..8 s at 30" made it "very frequently 30" (Seth). Now a late
@@ -7992,11 +7999,11 @@ static ABI uint64_t lbp3_main_flip(int arg) {
          * or a pass without exactly one sim step) are not the extra frame's fault: not counted. */
         const double interval = t - last_real_flip_ms;
         const int hitch = interval > adapt_hitch_ms || pass_steps != 1;
-        const int late = interval > (vr_on ? 50.0 : 40.0) && !hitch; /* lbp3: F94: in the 60 mode a late pass means a missed vblank, 50 ms; timed flips have no such step */
+        const int late = interval - pass_compile_ms > (vr_on ? 50.0 : 40.0) && !hitch; /* lbp3: F94: in the 60 mode a late pass means a missed vblank, 50 ms; timed flips have no such step */
         if (vr_hitch_ms > 0.0 && (interval > vr_hitch_ms || pass_steps != 1)) vr_hitch_recent = VR_HITCH_PASSES; /* lbppc F120 (a): before this pass's late-pass down below */
         if (hitch && interval > 40.0) ++st_hitches3;
         { static unsigned late_lines;
-          if (interval > 40.0 && late_lines < 200) { ++late_lines; printf("LBP3 60fps: slow pass %.1f ms (extra frame %.1f ms, rest %.1f ms)%s%c", interval, last_mid_ms, interval - last_mid_ms, hitch ? " hitch, not counted" : "", 10); } }
+          if (interval > 40.0 && late_lines < 200) { ++late_lines; printf("LBP3 60fps: slow pass %.1f ms (extra frame %.1f ms, rest %.1f ms, compiling %.1f ms)%s%c", interval, last_mid_ms, interval - last_mid_ms, pass_compile_ms, hitch ? " hitch, not counted" : !late ? " compiling, not counted" : "", 10); } }
         const uint32_t bit = 1u << adapt_pos;
         if (adapt_ring & bit) --adapt_late_count;
         adapt_ring &= ~bit;
