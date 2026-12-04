@@ -1350,6 +1350,25 @@ bool Presenter::PresentImage(Frame* frame, vk::Image image, bool last) {
                 DumpCapturePng(instance, scheduler, cmdbuf, image, vk::ImageLayout::eTransferSrcOptimal,
                                frame->width, frame->height, bgr, Lbp3DrawDiff::CaptureDir() + name);
             }
+            // lbppc (tests, tools/mac_bench.py): LBPPC_SHOT_REQUEST=<file>; a path written into that file asks for
+            // the next game frame as a PNG there (the file is removed when taken).
+            static const char* shot_request = std::getenv("LBPPC_SHOT_REQUEST");
+            if (shot_request && *shot_request && (bgr || rgba)) {
+                if (std::FILE* f = std::fopen(shot_request, "r")) {
+                    char path[1024] = {};
+                    const size_t n = std::fread(path, 1, sizeof(path) - 1, f);
+                    std::fclose(f);
+                    std::remove(shot_request);
+                    std::string shot(path, n);
+                    while (!shot.empty() && (shot.back() == '\n' || shot.back() == ' ')) {
+                        shot.pop_back();
+                    }
+                    if (!shot.empty()) {
+                        DumpCapturePng(instance, scheduler, cmdbuf, image, vk::ImageLayout::eTransferSrcOptimal,
+                                       frame->width, frame->height, bgr, std::move(shot), 960, 1);
+                    }
+                }
+            }
             if (std::string shot = BbBugReport::TakePictureRequest(); !shot.empty()) {
                 if (bgr || rgba) {
                     DumpCapturePng(instance, scheduler, cmdbuf, image, vk::ImageLayout::eTransferSrcOptimal,

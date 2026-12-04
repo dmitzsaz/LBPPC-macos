@@ -1,0 +1,17 @@
+# The Pod (light: ~330 draws) and the Prologue's level map (~730 draws), then measure each.
+wait Place:_In_the_Pod 400
+sleep 4
+press cross            # the network error dialog (offline)
+sleep 3
+measure 15 pod
+press square           # Use Pod Computer
+sleep 4
+measure 10 pod-menu
+press cross            # Play
+sleep 4
+press cross            # Adventure
+sleep 6
+press cross            # the Prologue planet
+sleep 8
+shot map
+measure 15 map

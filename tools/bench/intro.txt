@@ -1,0 +1,21 @@
+# From the start to the Prologue's Introduction level (a save whose Prologue is not finished), then measure.
+wait Place:_In_the_Pod 400
+sleep 4
+press cross            # the network error dialog (offline)
+sleep 2
+press square           # Use Pod Computer
+sleep 4
+press cross            # Play
+sleep 4
+press cross            # Adventure
+sleep 6
+press cross            # the Prologue planet
+sleep 8
+shot map
+measure 10 planet
+press cross            # Introduction
+wait Place:_Playing_Introduction 120
+sleep 5                # the end of loading
+shot intro-start
+measure 55 intro       # the level's opening (it plays by itself): the same minute every run
+shot intro

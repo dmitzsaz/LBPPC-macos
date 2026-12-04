@@ -1,0 +1,26 @@
+# The Prologue's Introduction level, walked through: right on the stick with jumps, 3 minutes, measured per minute.
+script to-intro
+sleep 10
+hold lx=255
+measure 20 walk-1
+press lx=255 cross ms=300
+hold lx=255
+shot walk-1
+measure 20 walk-2
+press lx=255 cross ms=300
+hold lx=255
+shot walk-2
+measure 20 walk-3
+press lx=255 cross ms=300
+hold lx=255
+measure 20 walk-4
+shot walk-4
+press lx=255 cross ms=300
+hold lx=255
+measure 20 walk-5
+shot walk-5
+press lx=255 cross ms=300
+hold lx=255
+measure 20 walk-6
+shot walk-6
+release

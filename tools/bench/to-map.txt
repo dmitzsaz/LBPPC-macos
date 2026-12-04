@@ -1,0 +1,13 @@
+# From the start to the Prologue's level map (stays there).
+wait Place:_In_the_Pod 400
+sleep 4
+press cross            # the network error dialog (offline)
+sleep 2
+press square           # Use Pod Computer
+sleep 4
+press cross            # Play
+sleep 4
+press cross            # Adventure
+sleep 6
+press cross            # the Prologue planet
+sleep 8
