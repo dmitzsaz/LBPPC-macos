@@ -1,0 +1,6 @@
+# The Pod (light), measured.
+wait Place:_In_the_Pod 400
+sleep 4
+press cross            # the network error dialog (offline)
+sleep 3
+measure 15 pod

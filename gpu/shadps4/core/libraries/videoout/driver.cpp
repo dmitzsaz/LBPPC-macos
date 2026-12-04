@@ -866,6 +866,7 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
     // only from the flip (PR #28 as proposed) added the wake-up delay to every frame: 116 FPS
     // at a cap of 120.
     const u32 frame_limit = EmulatorSettings.GetFrameLimit();
+    bool take_rate_as_time = false; // set below (take_any_tick)
     // bbport: frame generation with FIFO presentation lowers the limit while it runs
     // (BbSettings::frame_gen_flip_limit, set by the Presenter).
     const auto period_now = [frame_limit] {
@@ -879,8 +880,15 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
                                                       : frame_limit;
         return limit ? std::chrono::nanoseconds(1000000000 / limit) : std::chrono::nanoseconds(0);
     };
-    const auto next_slot = [&](std::chrono::steady_clock::time_point slot) {
-        const auto frame_period = period_now();
+    const auto next_slot = [&](std::chrono::steady_clock::time_point slot, int rate) {
+        auto frame_period = period_now();
+        // lbppc: the flips the fast vblank takes on any tick (take_any_tick) keep the game's flip rate as time:
+        // (rate + 1) 60 Hz vblanks. LittleBigPlanet 3 PC's 60 fps sets rate 1 for a pass that presents once (its
+        // fallback in heavy scenes); at the limit's 60 per second such passes ran 60 a second, the game twice as
+        // fast (M5 log: 31-41 steps a second while it fell back).
+        if (take_rate_as_time && rate > 0 && frame_period.count() > 0) {
+            frame_period = std::max(frame_period, std::chrono::nanoseconds(1000000000LL * (rate + 1) / 60));
+        }
         const auto slack = frame_period / 16;
         return std::max(slot + frame_period,
                         std::chrono::steady_clock::now() + frame_period - slack);
@@ -915,6 +923,7 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
         return EmulatorSettings.GetVblankFrequency() >= 240;
     }();
     const bool take_any_tick = immediate_flips && flip_now;
+    take_rate_as_time = take_any_tick;
     double lbp3_timed_last_flip_ms = 0.0; // lbp3: F94
 
     while (!token.stop_requested()) {
@@ -954,7 +963,7 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
             (take_any_tick || vblank_status.count % (flip_rate + 1) == 0)) {
             const auto request = receive_request();
             if (request && frame_limit) {
-                next_flip = next_slot(next_flip);
+                next_flip = next_slot(next_flip, request.lbp3_rate >= 0 ? request.lbp3_rate : flip_rate);
             }
             // lbp3: F94: not between timed flips (a repeat of the last frame would be a judder)
             const bool lbp3_between = lbp3_timed && Lbp3QpcMs() - lbp3_timed_last_flip_ms < 100.0;
@@ -1063,7 +1072,7 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
             }
             const auto request = receive_request();
             if (request) {
-                next_flip = next_slot(next_flip);
+                next_flip = next_slot(next_flip, request.lbp3_rate >= 0 ? request.lbp3_rate : main_port.flip_rate);
                 if (request.eop && LbppcDrawPos::Enabled()) {
                     LbppcDrawPos::FlipStage(4, 1);
                 }
