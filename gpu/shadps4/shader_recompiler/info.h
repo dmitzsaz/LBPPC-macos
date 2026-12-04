@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <span>
 #include <vector>
 #include <boost/container/static_vector.hpp>
@@ -159,7 +160,19 @@ struct Info : InfoPersistent {
     static inline thread_local UdSnapshot ud_snapshots[MaxUdSnapshots];
     static inline thread_local u32 num_ud_snapshots = 0;
 
+    /// lbppc: how many threads have one of the recompiler's thread-local overrides set (the snapshots here,
+    /// offline_flat_buf, the fetch shader overrides and snapshots in fetch_shader.h/.cpp); counted up before one
+    /// is set and down after it is cleared. A thread-local costs a call at every read on macOS (_tlv_get_addr,
+    /// ~3% of the GPU thread under Rosetta, through every sharp read): they are read only while this is not 0.
+    static inline std::atomic<int> tls_overrides{0};
+    static bool TlsOverrides() noexcept {
+        return tls_overrides.load(std::memory_order_relaxed) != 0;
+    }
+
     const UdSnapshot* Snapshot() const noexcept {
+        if (!TlsOverrides()) [[likely]] {
+            return nullptr;
+        }
         for (u32 i = 0; i < num_ud_snapshots; ++i) {
             if (ud_snapshots[i].info == this) {
                 return &ud_snapshots[i];
@@ -216,7 +229,7 @@ struct Info : InfoPersistent {
     static inline thread_local const std::vector<u32>* offline_flat_buf = nullptr;
 
     void RefreshFlatBuf() {
-        if (offline_flat_buf) {
+        if (TlsOverrides() && offline_flat_buf) {
             flattened_ud_buf.assign(srt_info.flattened_bufsize_dw, 0);
             std::copy_n(offline_flat_buf->begin(),
                         std::min(offline_flat_buf->size(), flattened_ud_buf.size()),

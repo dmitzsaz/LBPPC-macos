@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <map>
 #include <set>
@@ -160,6 +161,7 @@ public:
     void OnFence();
     void OnGuestFlip() {
         texture_cache.OnGuestFlip();
+        buffer_cache.OnGuestFlip();
     }
 
     PipelineCache& GetPipelineCache() {
@@ -576,6 +578,9 @@ private:
     bool dispatch_on_gfx{};
     // lbp3: two-stage draw pipeline (stage B state; the thread is the last member so it
     // stops first).
+    // lbppc: thread-locals cost a call (_tlv_get_addr) at every read on macOS, ~3% of the GPU thread under Rosetta
+    // through Regs() and the like: read only once the draw pipeline has ever set them.
+    static inline std::atomic<bool> stage_regs_used{false};
     static inline thread_local const AmdGpu::Regs* stage_regs = nullptr;
     static inline thread_local const AmdGpu::ComputeProgram* stage_cs = nullptr;
     AmdGpu::Regs pipe_regs{};

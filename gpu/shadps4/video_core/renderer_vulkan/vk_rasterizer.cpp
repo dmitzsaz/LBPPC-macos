@@ -350,19 +350,21 @@ static void DrawRecProfReport() {
 }
 
 inline const AmdGpu::Regs& Rasterizer::Regs() const {
-    return stage_regs ? *stage_regs : liverpool->regs;
+    return stage_regs_used.load(std::memory_order_relaxed) && stage_regs ? *stage_regs : liverpool->regs;
 }
 
 inline AmdGpu::CbDbExtent Rasterizer::CbExtent(u32 index) const {
-    return stage_regs ? pipe_cb_extent[index] : liverpool->last_cb_extent[index];
+    return stage_regs_used.load(std::memory_order_relaxed) && stage_regs ? pipe_cb_extent[index]
+                                                                    : liverpool->last_cb_extent[index];
 }
 
 inline const AmdGpu::ComputeProgram& Rasterizer::CsRegs() const {
-    return stage_cs ? *stage_cs : liverpool->GetCsRegs();
+    return stage_regs_used.load(std::memory_order_relaxed) && stage_cs ? *stage_cs : liverpool->GetCsRegs();
 }
 
 inline AmdGpu::CbDbExtent Rasterizer::DbExtent() const {
-    return stage_regs ? pipe_db_extent : liverpool->last_db_extent;
+    return stage_regs_used.load(std::memory_order_relaxed) && stage_regs ? pipe_db_extent
+                                                                    : liverpool->last_db_extent;
 }
 
 namespace {
@@ -1027,6 +1029,8 @@ void Rasterizer::RunDrawPacket(void* context, const u8* data, u32 size) {
         in += AmdGpu::RegDirty::BlockWords * sizeof(u32);
     }
     ASSERT(packet.num_stages <= Shader::Info::MaxUdSnapshots);
+    static const bool counted = (++Shader::Info::tls_overrides, true); // this thread's snapshots (info.h)
+    (void)counted;
     for (u32 i = 0; i < packet.num_stages; ++i) {
         const auto& stage = *reinterpret_cast<const PacketStage*>(in);
         in += sizeof(PacketStage);
@@ -1108,6 +1112,7 @@ void Rasterizer::RunDrawPacket(void* context, const u8* data, u32 size) {
         }
     }
     ASSERT(static_cast<u32>(in - data) == size);
+    stage_regs_used.store(true, std::memory_order_relaxed);
     stage_regs = &regs;
     self.pipe_cb_extent = packet.cb_extent;
     self.pipe_db_extent = packet.db_extent;

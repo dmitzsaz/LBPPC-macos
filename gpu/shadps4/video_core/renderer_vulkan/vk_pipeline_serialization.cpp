@@ -930,6 +930,7 @@ std::vector<u32> PipelineCache::TranslateRecorded(std::span<const u32> code,
     auto binding = spec.start;
     const auto recorded_fetch = Shader::Gcn::AsOptional(spec.fetch_shader_data);
     Shader::Gcn::g_fetch_shader_override = &recorded_fetch;
+    ++Shader::Info::tls_overrides; // before the overrides below are set (info.h)
     Shader::Info::offline_flat_buf = &recorded.flattened_ud_buf;
     Shader::Gcn::g_attrib_sharp_override = sharps;
     std::vector<u32> spv;
@@ -940,6 +941,7 @@ std::vector<u32> PipelineCache::TranslateRecorded(std::span<const u32> code,
     Shader::Info::offline_flat_buf = nullptr;
     Shader::Gcn::g_fetch_shader_override = nullptr;
     Shader::Gcn::g_attrib_sharp_override = nullptr;
+    --Shader::Info::tls_overrides;
     if (!spv.empty() && !SameResources(info, recorded)) {
         static const bool keep_all = [] {
             const char* env = std::getenv("BB_SHADER_LIST_DEBUG");

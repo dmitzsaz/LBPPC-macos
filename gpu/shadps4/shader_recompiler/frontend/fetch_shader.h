@@ -105,7 +105,7 @@ using RecordedSharps = std::vector<std::pair<u32, std::array<u32, 4>>>;
 inline thread_local const RecordedSharps* g_attrib_sharp_override = nullptr;
 
 inline AmdGpu::Buffer VertexAttribute::RawSharp(const Shader::Info& info) const noexcept {
-    if (g_attrib_sharp_override) {
+    if (Shader::Info::TlsOverrides() && g_attrib_sharp_override) {
         AmdGpu::Buffer buffer{};
         const u32 key = u32(sgpr_base) << 8 | dword_offset;
         for (const auto& [k, raw] : *g_attrib_sharp_override) {

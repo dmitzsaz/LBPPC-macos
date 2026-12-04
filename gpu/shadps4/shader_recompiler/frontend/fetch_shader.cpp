@@ -15,7 +15,8 @@ thread_local const FetchShaderSnapshot* compiler_snapshot = nullptr;
 }
 
 AmdGpu::Buffer VertexAttribute::GetSharp(const Shader::Info& info) const noexcept {
-    if (compiler_snapshot && compiler_snapshot->info == &info && compiler_snapshot->fetch) {
+    if (Info::TlsOverrides() && compiler_snapshot && compiler_snapshot->info == &info &&
+        compiler_snapshot->fetch) {
         const auto& attributes = compiler_snapshot->fetch->attributes;
         for (size_t i = 0; i < attributes.size(); ++i) {
             if (attributes[i] == *this) {
@@ -50,12 +51,13 @@ void FetchShaderSnapshot::Capture(const Info& source) {
 }
 
 ScopedFetchShaderSnapshot::ScopedFetchShaderSnapshot(const FetchShaderSnapshot& snapshot)
-    : previous{compiler_snapshot} {
+    : previous{(++Info::tls_overrides, compiler_snapshot)} {
     compiler_snapshot = &snapshot;
 }
 
 ScopedFetchShaderSnapshot::~ScopedFetchShaderSnapshot() {
     compiler_snapshot = previous;
+    --Info::tls_overrides;
 }
 
 /**
@@ -90,7 +92,7 @@ const u32* GetFetchShaderCode(const Info& info, u32 sgpr_base) {
 }
 
 bool ParseFetchShader(const Shader::Info& info, FetchShaderData& out_fetch_data) {
-    if (compiler_snapshot && compiler_snapshot->info == &info) {
+    if (Info::TlsOverrides() && compiler_snapshot && compiler_snapshot->info == &info) {
         if (!compiler_snapshot->fetch) {
             return false;
         }
@@ -101,7 +103,7 @@ bool ParseFetchShader(const Shader::Info& info, FetchShaderData& out_fetch_data)
         return false;
     }
     // lbppc: the first-start shader build translates a recorded shader (no fetch shader in memory).
-    if (g_fetch_shader_override) {
+    if (Info::TlsOverrides() && g_fetch_shader_override) {
         if (!*g_fetch_shader_override) {
             return false;
         }

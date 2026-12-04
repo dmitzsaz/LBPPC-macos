@@ -424,6 +424,34 @@ void BufferCache::EnsurePoolResident(u64 first_block, u64 last_block) {
 // every time) only when they changed since they were last taken. False: read it in place.
 bool BufferCache::TakePoolSnapshot(VAddr device_addr, u32 size,
                                    std::pair<const Buffer*, u64>& snapshot) {
+    // lbppc diagnostics (LBPPC_POOL_STATS=1): what the large ranges came to, every 5 s.
+    static const bool stats_on = [] {
+        const char* env = std::getenv("LBPPC_POOL_STATS");
+        return env && env[0] == '1';
+    }();
+    static struct {
+        u64 reused, clean_hits, sampled_clean, sampled_mb, first, written, changed, taken, small;
+        std::chrono::steady_clock::time_point next;
+    } st{};
+    if (stats_on) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= st.next) {
+            if (st.next != std::chrono::steady_clock::time_point{}) {
+                std::printf("Pool snapshots (5 s): reused %llu, small copies %llu; large: clean (cached) %llu, "
+                            "sampled clean %llu (%llu MiB walked), copied: first %llu written %llu changed %llu "
+                            "taken %llu\n",
+                            (unsigned long long)st.reused, (unsigned long long)st.small,
+                            (unsigned long long)st.clean_hits, (unsigned long long)st.sampled_clean,
+                            (unsigned long long)(st.sampled_mb >> 20), (unsigned long long)st.first,
+                            (unsigned long long)st.written, (unsigned long long)st.changed,
+                            (unsigned long long)st.taken);
+                std::fflush(stdout);
+            }
+            const auto next = now + std::chrono::seconds(5);
+            st = {};
+            st.next = next;
+        }
+    }
     constexpr u64 AlwaysCopied = 256_KB;
     constexpr u64 Window = 4_MB;
 
@@ -431,30 +459,44 @@ bool BufferCache::TakePoolSnapshot(VAddr device_addr, u32 size,
     // and a staging copy stays valid until its submission has completed.
     if (const u64 tick = scheduler.CurrentTick(); tick != pool_snapshot_tick) {
         pool_snapshots.clear();
-        pool_clean.clear();
         pool_snapshot_tick = tick;
     }
     if (auto it = pool_snapshots.upper_bound(device_addr); it != pool_snapshots.begin()) {
         --it;
         if (device_addr + size <= it->second.end) {
             snapshot = {it->second.buffer, it->second.offset + (device_addr - it->first)};
+            ++st.reused;
             return true;
         }
     }
 
     VAddr copy_start = device_addr;
     VAddr copy_end = device_addr + size;
+    if (pool_clean_stale.exchange(false, std::memory_order_acquire)) {
+        pool_clean.clear();
+    }
     if (size > AlwaysCopied) {
-        // Found unchanged earlier in this submission: read in place without sampling it again. Many
-        // draws bind the same mesh (an explosion's pieces: hundreds a frame), and the sample reads a
-        // word from every 4 KiB page of it (an M4 under Rosetta: 6% of the GPU thread).
+        // Found unchanged earlier in this frame (until the next guest flip; a frame is 15-60
+        // submissions): read in place without sampling it again. Many draws bind the same mesh (an
+        // explosion's pieces: hundreds a frame), and the sample reads a word from every 4 KiB page of
+        // it (an M4 under Rosetta, HSH's start: 7.0 -> 5.3 us a draw). Page-protection writes are still
+        // checked; a clean range read in place shows what is there.
         static const bool clean_cache = [] { // LBPPC_POOL_CLEAN=0: sample every time (A/B)
             const char* env = std::getenv("LBPPC_POOL_CLEAN");
             return !(env && env[0] == '0');
         }();
+        // A write the page protection saw since makes it taken (below) as before (the check clears
+        // what it saw: carried into `written` there).
+        bool written = false;
         if (auto it = pool_clean.upper_bound(device_addr); clean_cache && it != pool_clean.begin()) {
             if (device_addr + size <= std::prev(it)->second) {
-                return false;
+                memory_tracker->ForEachUploadRange(
+                    device_addr, size, false, [&written](auto, auto) { written = true; });
+                if (!written) {
+                    ++st.clean_hits;
+                    return false;
+                }
+                pool_clean.erase(std::prev(it));
             }
         }
         u64 backing_offset = 0;
@@ -469,7 +511,6 @@ bool BufferCache::TakePoolSnapshot(VAddr device_addr, u32 size,
         }
         // Written since it was last taken: page protection, and a sample every 4 KiB compared
         // with last time (some writes reach the memory without a fault on these pages).
-        bool written = false;
         memory_tracker->ForEachUploadRange(
             device_addr, size, false, [&written](auto, auto) { written = true; });
         u64 view_size = 0;
@@ -484,11 +525,29 @@ bool BufferCache::TakePoolSnapshot(VAddr device_addr, u32 size,
         auto [entry, first_time] = pool_sums.try_emplace(device_addr, sum);
         const bool changed = entry->second != sum;
         entry->second = sum;
+        st.sampled_mb += size;
+        st.first += first_time;
+        st.written += !first_time && written;
+        st.changed += !first_time && !written && changed;
+        st.taken += !first_time && !written && !changed && taken;
         if (!taken && !first_time && !written && !changed) {
-            auto [clean, added] = pool_clean.try_emplace(device_addr, device_addr + size);
-            if (!added && clean->second < device_addr + size) {
-                clean->second = device_addr + size;
+            ++st.sampled_clean;
+            // Kept as merged intervals, the end at its page: the same mesh is bound with sizes a few
+            // bytes apart and from starts that slide along it (two-thirds of the samples missed).
+            VAddr start = device_addr;
+            VAddr end = Common::AlignUp(device_addr + size, 4_KB);
+            auto next = pool_clean.upper_bound(start);
+            if (next != pool_clean.begin() && std::prev(next)->second >= start) {
+                --next;
+                start = next->first;
+                end = std::max(end, next->second);
+                next = pool_clean.erase(next);
             }
+            while (next != pool_clean.end() && next->first <= end) {
+                end = std::max(end, next->second);
+                next = pool_clean.erase(next);
+            }
+            pool_clean.emplace(start, end);
             return false;
         }
         // The aligned window around it, so that other parts of the same buffer bound later in
@@ -511,6 +570,7 @@ bool BufferCache::TakePoolSnapshot(VAddr device_addr, u32 size,
         }
     }
 
+    st.small += size <= AlwaysCopied;
     const u64 alignment =
         std::max<u64>(instance.StorageMinAlignment(), instance.UniformMinAlignment());
     const u64 copy_size = copy_end - copy_start;

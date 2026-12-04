@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <map>
 #include "lbp3_copy.h"
 
@@ -246,6 +247,15 @@ private:
     /// lbppc (pool mode): read-only game data copied as the draw is recorded (see the definition);
     /// false when it is read in place.
     bool TakePoolSnapshot(VAddr device_addr, u32 size, std::pair<const Buffer*, u64>& snapshot);
+
+public:
+    /// lbppc: a guest flip (in order with the draws): large read-only ranges are sampled again.
+    /// May run on another thread than the draws (RunInOrder): only flagged here.
+    void OnGuestFlip() {
+        pool_clean_stale.store(true, std::memory_order_release);
+    }
+
+private:
     /// lbppc (pool mode): page table entries of the blocks, pointing into the backing view.
     void EnsurePoolResident(u64 first_block, u64 last_block);
 
@@ -336,8 +346,9 @@ private:
         u64 offset;
     };
     std::map<VAddr, PoolSnapshot> pool_snapshots;
-    /// lbppc: larger read-only ranges found unchanged this submission (start -> end): read in place.
+    /// lbppc: larger read-only ranges found unchanged this frame (start -> end): read in place.
     std::map<VAddr, VAddr> pool_clean;
+    std::atomic<bool> pool_clean_stale{};
     u64 pool_snapshot_tick{~0ull};
     /// lbppc: a sample of the larger read-only ranges as last taken, to see them change.
     std::unordered_map<VAddr, u64> pool_sums;
