@@ -48,6 +48,11 @@ class TablesTest(unittest.TestCase):
 
 
 class SessionTest(unittest.TestCase):
+    def setUp(self):
+        saved = up.APPLE_GPU
+        up.APPLE_GPU = False  # the Windows / Linux defaults these tests check (MacDefaultTest: macOS)
+        self.addCleanup(setattr, up, 'APPLE_GPU', saved)
+
     def folder(self):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
@@ -188,6 +193,16 @@ class SessionTest(unittest.TestCase):
             encoding='utf-8')
         self.assertEqual(up.availability(folder), {'fsr3': None, 'fsr4': 'needs an AMD Radeon RX 9000 GPU',
                                                    'dlss': 'needs an NVIDIA RTX GPU'})
+
+
+
+class MacDefaultTest(unittest.TestCase):
+    def test_apple_gpu_defaults_to_fsr3(self):
+        saved = up.APPLE_GPU
+        up.APPLE_GPU = True
+        self.addCleanup(setattr, up, 'APPLE_GPU', saved)
+        with tempfile.TemporaryDirectory() as folder:
+            self.assertEqual(up.default_choice(Path(folder), adapters=[]), 'fsr3')
 
 
 if __name__ == '__main__':

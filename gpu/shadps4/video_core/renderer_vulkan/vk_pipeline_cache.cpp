@@ -188,6 +188,7 @@ const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(PipelineSelection& se
             regs.clipper_control.clip_space == AmdGpu::ClipSpace::MinusWToW;
         info.hw.vs.clip_disable = regs.IsClipDisabled();
         info.hw.vs.motion_vectors = sel.motion;
+        info.hw.vs.layer_from_instance = sel.layered;
         break;
     }
     case HwStage::Fragment: {
@@ -698,6 +699,7 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
         }
     }
     sel.draw_indirect_params = params;
+    sel.indirect = indirect;
     if (!RefreshGraphicsKey(sel)) {
         return nullptr;
     }
@@ -945,6 +947,7 @@ bool PipelineCache::RefreshGraphicsKey(PipelineSelection& sel) {
                            (lbp3 && regs.stage_enable.raw == AmdGpu::ShaderStageEnable::VgtStages::EsGs));
     }
     sel.motion = false;
+    sel.layered = false;
 
     // First pass to fill render target information needed by shader recompiler
     for (s32 cb = 0; cb < AmdGpu::NUM_COLOR_BUFFERS && !skip_cb_binding; ++cb) {
@@ -1028,6 +1031,51 @@ bool PipelineCache::RefreshGraphicsKey(PipelineSelection& sel) {
             return false;
         }
     }
+
+    // lbppc (layered targets): a draw into one slice of an array (slice > 0), alone on its target, goes to a pass
+    // over the whole array with the slice as its layer (the vertex shader writes the instance index as the layer,
+    // the draw's first instance is the slice): LBP3 draws its sprite lights and dynamic AO a slice per pass (192
+    // passes a frame, each a pass of its own on a tiled GPU). LBPPC_LAYERED_TARGETS=0 off (on by default on
+    // macOS, LBPPC_LAYERED_TARGETS=1 elsewhere).
+    {
+        static const bool layered_on = [] {
+            const char* value = std::getenv("LBPPC_LAYERED_TARGETS");
+#ifdef __APPLE__
+            return !(value && value[0] == '0');
+#else
+            return value && value[0] == '1';
+#endif
+        }();
+        const auto& cb0 = regs.color_buffers[0];
+        u32 targets = 0;
+        for (s32 cb = 0; cb < AmdGpu::NUM_COLOR_BUFFERS && !skip_cb_binding; ++cb) {
+            targets += (regs.color_buffers[cb] && regs.color_target_mask.GetMask(cb)) ? 1 : 0;
+        }
+        const auto* vs = sel.infos[static_cast<u32>(Shader::SwStage::Vertex)];
+        bool eligible = layered_on && !sel.motion && !sel.indirect && targets == 1 && cb0 &&
+                        regs.color_target_mask.GetMask(0) && !db_enabled &&
+                        regs.stage_enable.raw == AmdGpu::ShaderStageEnable::VgtStages::Vs &&
+                        cb0.view.slice_start == cb0.view.slice_max && cb0.view.slice_start > 0 &&
+                        regs.num_instances.NumInstances() == 1 && vs &&
+                        !vs->loads.Get(Shader::IR::Attribute::InstanceId) &&
+                        !vs->loads.Get(Shader::IR::Attribute::BaseInstance);
+        if (eligible) {
+            // Instance-rate vertex data would be fetched from the slice's instance.
+            Shader::Gcn::FetchShaderData fetch;
+            if (Shader::Gcn::ParseFetchShader(*vs, fetch)) {
+                for (const auto& attribute : fetch.attributes) {
+                    eligible &= attribute.GetStepRate() == Shader::Gcn::VertexAttribute::InstanceIdType::None;
+                }
+            }
+        }
+        if (eligible) {
+            sel.layered = true;
+            if (!RefreshGraphicsStages(sel)) {
+                return false;
+            }
+        }
+    }
+    key.layered = sel.layered;
 
     // Second pass to mask out render targets not written by shader and fill remaining info
     u8 color_samples = 0;

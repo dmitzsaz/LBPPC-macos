@@ -171,7 +171,7 @@ index 15ac3a5a506..1a2e98bca0e 100644
                          index_buffer_size_el, in_el_size_B, out_el_size_B,
                          restart_index, flatshade_first, true, mode, scratch);
 diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.c b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
-index 9ba8a71b726..7c4b07b3edf 100644
+index 9ba8a71b726..ae49e919bf2 100644
 --- a/src/kosmickrisp/vulkan/kk_cmd_buffer.c
 +++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
 @@ -1,3 +1,4 @@
@@ -179,19 +179,37 @@ index 9ba8a71b726..7c4b07b3edf 100644
  /*
   * Copyright © 2022 Collabora Ltd. and Red Hat Inc.
   * Copyright 2025 LunarG, Inc.
-@@ -60,6 +61,64 @@ kk_cmd_release_resources(struct kk_device *dev, struct kk_cmd_buffer *cmd)
+@@ -60,6 +61,86 @@ kk_cmd_release_resources(struct kk_device *dev, struct kk_cmd_buffer *cmd)
     util_dynarray_clear(&cmd->ts_stage_map);
  }
  
++/* lbp3: off by default (MESA_KK_PRE_RENDER=1 on): a Metal command buffer per render pass cost more than the
++ * splits it saves once LBP3 has few mid-pass dispatches (quads as triangles, no list restart): its intro level
++ * (~290 render passes a frame) ran 28.8 FPS with it, 30.0 without. */
 +static bool
 +kk_pre_render_enabled(void)
 +{
 +   static int enabled = -1;
 +   if (enabled < 0) {
 +      const char *v = getenv("MESA_KK_PRE_RENDER");
-+      enabled = !(v && *v == '0');
++      enabled = v && *v == '1';
 +   }
 +   return enabled;
++}
++
++/* lbp3: MESA_KK_GPU_TIMES=2: the info of the segment appended now. */
++static void
++kk_seg_info_push(struct kk_cmd_buffer *cmd, const struct kk_seg_info *info)
++{
++   util_dynarray_append(&cmd->metal.seg_info, *info);
++}
++
++static void
++kk_seg_info_next(struct kk_cmd_buffer *cmd)
++{
++   kk_seg_info_push(cmd, &cmd->metal.seg_cur);
++   memset(&cmd->metal.seg_cur, 0, sizeof(cmd->metal.seg_cur));
++   cmd->metal.seg_cur.kind = 'C';
 +}
 +
 +/* lbp3: ends the current Metal command buffer, appends it to the segments to
@@ -212,6 +230,7 @@ index 9ba8a71b726..7c4b07b3edf 100644
 +
 +   mtl_end_command_buffer(cmd->metal.cmd_buf);
 +   util_dynarray_append(&cmd->metal.segments, cmd->metal.cmd_buf);
++   kk_seg_info_next(cmd);
 +   kk_cmd_pool_return_allocator(pool, cmd->metal.allocator);
 +
 +   cmd->metal.cmd_buf = next;
@@ -237,6 +256,9 @@ index 9ba8a71b726..7c4b07b3edf 100644
 +       cmd->metal.cmd_buf != cmd->metal.first_cmd_buf)
 +      kk_cmd_pool_return_cmd_buf(pool, cmd->metal.cmd_buf);
 +   util_dynarray_clear(&cmd->metal.segments);
++   util_dynarray_clear(&cmd->metal.seg_info);
++   memset(&cmd->metal.seg_cur, 0, sizeof(cmd->metal.seg_cur));
++   cmd->metal.seg_cur.kind = 'C';
 +   cmd->metal.cmd_buf = cmd->metal.first_cmd_buf;
 +   cmd->metal.cmd_buf_used = false;
 +}
@@ -244,15 +266,16 @@ index 9ba8a71b726..7c4b07b3edf 100644
  /* Ends Metal command buffer recording and returns allocator to pool for reuse */
  static void
  end_recording(struct kk_cmd_buffer *cmd)
-@@ -69,6 +128,7 @@ end_recording(struct kk_cmd_buffer *cmd)
+@@ -69,6 +150,8 @@ end_recording(struct kk_cmd_buffer *cmd)
  
     cs_end(cmd);
     mtl_end_command_buffer(cmd->metal.cmd_buf);
 +   util_dynarray_append(&cmd->metal.segments, cmd->metal.cmd_buf);
++   kk_seg_info_next(cmd);
     kk_cmd_pool_return_allocator(kk_cmd_buffer_pool(cmd), cmd->metal.allocator);
     cmd->metal.allocator = NULL;
  }
-@@ -85,9 +145,12 @@ kk_destroy_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer)
+@@ -85,9 +168,13 @@ kk_destroy_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer)
  
     /* Ensure closed command buffer for safe returns to pool */
     end_recording(cmd);
@@ -264,18 +287,20 @@ index 9ba8a71b726..7c4b07b3edf 100644
     cmd->metal.cmd_buf = NULL;
 +   cmd->metal.first_cmd_buf = NULL;
 +   util_dynarray_fini(&cmd->metal.segments);
++   util_dynarray_fini(&cmd->metal.seg_info);
  
     mtl_release(cmd->argument_table);
  
-@@ -131,6 +194,7 @@ kk_create_cmd_buffer(struct vk_command_pool *vk_pool,
+@@ -131,6 +218,8 @@ kk_create_cmd_buffer(struct vk_command_pool *vk_pool,
     cmd->ts_resolves = UTIL_DYNARRAY_INIT;
     cmd->ts_stage_map = UTIL_DYNARRAY_INIT;
     cmd->post_render_writes = UTIL_DYNARRAY_INIT;
 +   cmd->metal.segments = UTIL_DYNARRAY_INIT;
++   cmd->metal.seg_info = UTIL_DYNARRAY_INIT;
  
     {
        mtl_argument_table_descriptor *desc = mtl_new_argument_table_descriptor();
-@@ -165,6 +229,7 @@ kk_reset_cmd_buffer_internal(struct kk_cmd_buffer *cmd)
+@@ -165,6 +254,7 @@ kk_reset_cmd_buffer_internal(struct kk_cmd_buffer *cmd)
  
     /* Ensure closed command buffer so we can start it again */
     end_recording(cmd);
@@ -283,7 +308,7 @@ index 9ba8a71b726..7c4b07b3edf 100644
     kk_cmd_release_resources(dev, cmd);
  
     cmd->uploader.bo = NULL;
-@@ -172,6 +237,7 @@ kk_reset_cmd_buffer_internal(struct kk_cmd_buffer *cmd)
+@@ -172,6 +262,7 @@ kk_reset_cmd_buffer_internal(struct kk_cmd_buffer *cmd)
  
     memset(&cmd->state, 0, sizeof(cmd->state));
     cmd->uses_heap = false;
@@ -291,7 +316,7 @@ index 9ba8a71b726..7c4b07b3edf 100644
  }
  
  static void
-@@ -202,8 +268,8 @@ kk_BeginCommandBuffer(VkCommandBuffer commandBuffer,
+@@ -202,8 +293,8 @@ kk_BeginCommandBuffer(VkCommandBuffer commandBuffer,
  
     /* If this is the first time starting the command buffer allocate Metal
      * resources */
@@ -302,7 +327,7 @@ index 9ba8a71b726..7c4b07b3edf 100644
  
        if (cmd->metal.cmd_buf == NULL)
           goto fail_cmd;
-@@ -226,12 +292,13 @@ kk_BeginCommandBuffer(VkCommandBuffer commandBuffer,
+@@ -226,12 +317,13 @@ kk_BeginCommandBuffer(VkCommandBuffer commandBuffer,
           goto fail_allocator;
     }
     mtl_begin_command_buffer(cmd->metal.cmd_buf, cmd->metal.allocator);
@@ -317,7 +342,7 @@ index 9ba8a71b726..7c4b07b3edf 100644
  fail_cmd:
     return VK_ERROR_OUT_OF_DEVICE_MEMORY;
  }
-@@ -262,6 +329,7 @@ kk_encoder_update_debug(struct kk_cmd_buffer *cmd, mtl_command_encoder *encoder)
+@@ -262,6 +354,7 @@ kk_encoder_update_debug(struct kk_cmd_buffer *cmd, mtl_command_encoder *encoder)
  void
  cs_start_render(struct kk_cmd_buffer *cmd)
  {
@@ -325,7 +350,7 @@ index 9ba8a71b726..7c4b07b3edf 100644
     struct kk_graphics_state *state = &cmd->state.gfx;
     uint32_t view_mask = state->render.view_mask;
     assert(state->render_pass_descriptor);
-@@ -269,6 +337,12 @@ cs_start_render(struct kk_cmd_buffer *cmd)
+@@ -269,8 +362,21 @@ cs_start_render(struct kk_cmd_buffer *cmd)
     /* Ensure no other active encoder, aka compute */
     cs_end(cmd);
  
@@ -337,8 +362,25 @@ index 9ba8a71b726..7c4b07b3edf 100644
 +
     cmd->metal.render = mtl_new_render_command_encoder_with_descriptor(
        cmd->metal.cmd_buf, state->render_pass_descriptor);
++   if (cmd->metal.seg_cur.kind != 'R') {
++      cmd->metal.seg_cur.kind = 'R';
++      cmd->metal.seg_cur.w = state->render.area.extent.width;
++      cmd->metal.seg_cur.h = state->render.area.extent.height;
++      cmd->metal.seg_cur.colors = state->render.color_att_count;
++      cmd->metal.seg_cur.depth = state->render.depth_att.vk_format != VK_FORMAT_UNDEFINED;
++   }
  
-@@ -315,6 +389,37 @@ cs_get_render(struct kk_cmd_buffer *cmd)
+    kk_encoder_update_debug(cmd, cmd->metal.render);
+    /* Starting a new render pass means we already flushed and no barrier is
+@@ -300,6 +406,7 @@ mtl_render_encoder *
+ cs_get_render(struct kk_cmd_buffer *cmd)
+ {
+    struct kk_graphics_state *gfx = &cmd->state.gfx;
++   cmd->metal.seg_cur.draws++;
+ 
+    if (gfx->need_to_start_render_pass) {
+       gfx->render.samples = gfx->pipeline_sample_count;
+@@ -315,6 +422,39 @@ cs_get_render(struct kk_cmd_buffer *cmd)
  mtl_compute_encoder *
  cs_get_compute(struct kk_cmd_buffer *cmd)
  {
@@ -355,6 +397,8 @@ index 9ba8a71b726..7c4b07b3edf 100644
 +               /* Before the render pass's own command buffer (the current
 +                * one, appended to the segments when it ends). */
 +               util_dynarray_append(&cmd->metal.segments, pre);
++               const struct kk_seg_info pre_info = {.kind = 'P'};
++               kk_seg_info_push(cmd, &pre_info);
 +               cmd->metal.pre_cmd_buf = pre;
 +               cmd->metal.pre_allocator = allocator;
 +            } else if (pre) {
@@ -376,15 +420,17 @@ index 9ba8a71b726..7c4b07b3edf 100644
     /* If we are inside render, we need to force a restart later */
     if (cmd->metal.render) {
        kk_apply_attachment_store_ops(cmd, true);
-@@ -324,6 +429,7 @@ cs_get_compute(struct kk_cmd_buffer *cmd)
+@@ -323,7 +463,9 @@ cs_get_compute(struct kk_cmd_buffer *cmd)
+       cmd->state.gfx.need_to_start_render_pass = true;
     }
  
++   cmd->metal.seg_cur.computes++;
     if (cmd->metal.compute == NULL) {
 +      cmd->metal.cmd_buf_used = true;
        cmd->metal.compute = mtl_new_compute_command_encoder(cmd->metal.cmd_buf);
        mtl_compute_set_argument_table(cmd->metal.compute, cmd->argument_table);
        kk_encoder_update_debug(cmd, cmd->metal.compute);
-@@ -335,8 +441,13 @@ cs_get_compute(struct kk_cmd_buffer *cmd)
+@@ -335,8 +477,13 @@ cs_get_compute(struct kk_cmd_buffer *cmd)
  static void
  end_encoder(struct kk_cmd_buffer *cmd, mtl_command_encoder *encoder)
  {
@@ -400,7 +446,7 @@ index 9ba8a71b726..7c4b07b3edf 100644
     mtl_end_encoding(encoder);
     mtl_release(encoder);
  
-@@ -384,6 +495,23 @@ cs_end(struct kk_cmd_buffer *cmd)
+@@ -384,6 +531,23 @@ cs_end(struct kk_cmd_buffer *cmd)
        end_encoder(cmd, cmd->metal.compute);
        cmd->metal.compute = NULL;
     }
@@ -424,7 +470,7 @@ index 9ba8a71b726..7c4b07b3edf 100644
  }
  
  void
-@@ -1096,9 +1224,7 @@ kk_CmdBeginDebugUtilsLabelEXT(VkCommandBuffer _commandBuffer,
+@@ -1096,9 +1260,7 @@ kk_CmdBeginDebugUtilsLabelEXT(VkCommandBuffer _commandBuffer,
        mtl_encoder_push_debug_group(cmd->metal.render, pLabelInfo->pLabelName);
     else if (cmd->metal.compute)
        mtl_encoder_push_debug_group(cmd->metal.compute, pLabelInfo->pLabelName);
@@ -435,7 +481,7 @@ index 9ba8a71b726..7c4b07b3edf 100644
  }
  
  VKAPI_ATTR void VKAPI_CALL
-@@ -1111,8 +1237,7 @@ kk_CmdEndDebugUtilsLabelEXT(VkCommandBuffer _commandBuffer)
+@@ -1111,8 +1273,7 @@ kk_CmdEndDebugUtilsLabelEXT(VkCommandBuffer _commandBuffer)
        mtl_encoder_pop_debug_group(cmd->metal.render);
     else if (cmd->metal.compute)
        mtl_encoder_pop_debug_group(cmd->metal.compute);
@@ -446,10 +492,10 @@ index 9ba8a71b726..7c4b07b3edf 100644
  
  VKAPI_ATTR void VKAPI_CALL
 diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.h b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
-index 20e585458b8..495af8d66b8 100644
+index 20e585458b8..5e80cf3f825 100644
 --- a/src/kosmickrisp/vulkan/kk_cmd_buffer.h
 +++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
-@@ -242,6 +242,20 @@ struct kk_cmd_buffer {
+@@ -242,6 +242,28 @@ struct kk_cmd_buffer {
        mtl_command_buffer *cmd_buf;
        mtl_render_encoder *render;
        mtl_compute_encoder *compute;
@@ -467,10 +513,18 @@ index 20e585458b8..495af8d66b8 100644
 +      mtl_command_buffer *pre_cmd_buf;
 +      mtl_command_allocator *pre_allocator;
 +      mtl_compute_encoder *pre_compute;
++      /* lbp3: MESA_KK_GPU_TIMES=2 (diagnostics): what each segment holds
++       * (struct kk_seg_info, parallel to segments) and the current one. */
++      struct util_dynarray seg_info;
++      struct kk_seg_info {
++         uint16_t w, h;
++         uint8_t colors, depth, kind; /* kind: 'R' render pass, 'P' pre, 'C' other */
++         uint32_t draws, computes;
++      } seg_cur;
     } metal;
     /* Pending timestamp resolves (struct kk_ts_resolve), flushed at cs_end. */
     struct util_dynarray ts_resolves;
-@@ -279,6 +293,10 @@ struct kk_cmd_buffer {
+@@ -279,6 +301,10 @@ struct kk_cmd_buffer {
     /* Metal command buffers are single-shot: a resubmission must re-record
      * by replaying the enqueued commands (see rerecord_cmd_buffer). */
     bool submitted;
@@ -569,10 +623,79 @@ index 104d73d7279..dd56e10e233 100644
                                        ? MTL_VISIBILITY_RESULT_MODE_COUNTING
                                        : MTL_VISIBILITY_RESULT_MODE_BOOLEAN;
 diff --git a/src/kosmickrisp/vulkan/kk_queue.c b/src/kosmickrisp/vulkan/kk_queue.c
-index 5509318ffa0..4f225fa9c9f 100644
+index 5509318ffa0..64c7992daa1 100644
 --- a/src/kosmickrisp/vulkan/kk_queue.c
 +++ b/src/kosmickrisp/vulkan/kk_queue.c
-@@ -86,7 +86,9 @@ rerecord_commit_callback(struct mtl_feedback_data *data)
+@@ -18,6 +18,52 @@
+ 
+ #include "vk_cmd_queue.h"
+ 
++#include "util/simple_mtx.h"
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++/* lbp3: MESA_KK_GPU_TIMES=1 (diagnostics): how busy the GPU is, from the commit feedback's GPU start and end times:
++ * once a second, the busy time (the union of the commits' GPU intervals), the commits and the longest one. */
++static simple_mtx_t kk_gpu_times_mutex = SIMPLE_MTX_INITIALIZER;
++static struct {
++   int on;
++   double window_start, busy_end, busy, longest;
++   unsigned commits;
++} kk_gpu_times = {.on = -1};
++
++static void
++kk_gpu_times_note(double start, double end)
++{
++   if (kk_gpu_times.on < 0) {
++      const char *env = getenv("MESA_KK_GPU_TIMES");
++      kk_gpu_times.on = env ? atoi(env) : 0;
++   }
++   if (!kk_gpu_times.on || !(end > start))
++      return;
++   simple_mtx_lock(&kk_gpu_times_mutex);
++   if (kk_gpu_times.window_start == 0.0)
++      kk_gpu_times.window_start = start;
++   const double from = start > kk_gpu_times.busy_end ? start : kk_gpu_times.busy_end;
++   if (end > from)
++      kk_gpu_times.busy += end - from;
++   if (end > kk_gpu_times.busy_end)
++      kk_gpu_times.busy_end = end;
++   if (end - start > kk_gpu_times.longest)
++      kk_gpu_times.longest = end - start;
++   kk_gpu_times.commits++;
++   const double span = end - kk_gpu_times.window_start;
++   if (span >= 1.0) {
++      fprintf(stderr, "KK GPU: busy %.0f ms of %.0f ms (%.0f%%), %u commits, longest %.1f ms\n",
++              kk_gpu_times.busy * 1e3, span * 1e3, 100.0 * kk_gpu_times.busy / span, kk_gpu_times.commits,
++              kk_gpu_times.longest * 1e3);
++      kk_gpu_times.window_start = end;
++      kk_gpu_times.busy = kk_gpu_times.longest = 0.0;
++      kk_gpu_times.commits = 0u;
++   }
++   simple_mtx_unlock(&kk_gpu_times_mutex);
++}
++
+ struct kk_commit_data {
+    struct kk_queue *queue;
+    struct kk_cmd_buffer *cmd;
+@@ -53,6 +99,7 @@ check_device_lost(struct kk_device *dev, struct mtl_feedback_data *data)
+ static void
+ commit_callback(struct mtl_feedback_data *data)
+ {
++   kk_gpu_times_note(data->gpu_start, data->gpu_end);
+    check_device_lost((struct kk_device *)data->user_data, data);
+ }
+ 
+@@ -63,6 +110,7 @@ rerecord_commit_callback(struct mtl_feedback_data *data)
+    struct kk_queue *queue = commit->queue;
+    struct kk_device *dev = kk_queue_device(queue);
+ 
++   kk_gpu_times_note(data->gpu_start, data->gpu_end);
+    check_device_lost(dev, data);
+ 
+    /* Completion callbacks are called from multiple threads, so we need to
+@@ -86,7 +134,76 @@ rerecord_commit_callback(struct mtl_feedback_data *data)
  static bool
  kk_cmd_buffer_has_work(struct kk_cmd_buffer *cmd)
  {
@@ -580,10 +703,99 @@ index 5509318ffa0..4f225fa9c9f 100644
 +   /* lbp3: the Metal command buffers recorded, in commit order. */
 +   return util_dynarray_num_elements(&cmd->metal.segments,
 +                                     mtl_command_buffer *) > 0u;
++}
++
++/* MESA_KK_GPU_TIMES=2: each segment committed on its own, its GPU time added to its kind (size, attachments). */
++struct kk_seg_feedback {
++   struct kk_device *dev;
++   struct kk_seg_info info;
++};
++#define KK_SEG_KINDS 64
++static struct {
++   struct kk_seg_info key;
++   double ms;
++   unsigned count, draws;
++} kk_seg_stats[KK_SEG_KINDS];
++static double kk_seg_window;
++static unsigned kk_seg_segments;
++
++static bool
++kk_seg_same(const struct kk_seg_info *a, const struct kk_seg_info *b)
++{
++   return a->kind == b->kind && a->w == b->w && a->h == b->h && a->colors == b->colors && a->depth == b->depth;
++}
++
++static void
++kk_seg_callback(struct mtl_feedback_data *data)
++{
++   struct kk_seg_feedback *fb = data->user_data;
++   kk_gpu_times_note(data->gpu_start, data->gpu_end);
++   check_device_lost(fb->dev, data);
++   simple_mtx_lock(&kk_gpu_times_mutex);
++   const double ms = (data->gpu_end - data->gpu_start) * 1e3;
++   int slot = -1;
++   for (int i = 0; i < KK_SEG_KINDS && slot < 0; ++i) {
++      if (kk_seg_stats[i].count == 0 || kk_seg_same(&kk_seg_stats[i].key, &fb->info))
++         slot = i;
++   }
++   if (slot >= 0) {
++      kk_seg_stats[slot].key = fb->info;
++      kk_seg_stats[slot].ms += ms > 0 ? ms : 0;
++      kk_seg_stats[slot].count++;
++      kk_seg_stats[slot].draws += fb->info.draws;
++   }
++   kk_seg_segments++;
++   if (kk_seg_window == 0.0)
++      kk_seg_window = data->gpu_start;
++   if (data->gpu_end - kk_seg_window >= 5.0) {
++      const double span = data->gpu_end - kk_seg_window;
++      fprintf(stderr, "KK SEG: %u segments in %.1f s; GPU ms per second by kind:\n", kk_seg_segments, span);
++      for (int n = 0; n < 24; ++n) {
++         int best = -1;
++         for (int i = 0; i < KK_SEG_KINDS; ++i) {
++            if (kk_seg_stats[i].count && (best < 0 || kk_seg_stats[i].ms > kk_seg_stats[best].ms))
++               best = i;
++         }
++         if (best < 0)
++            break;
++         const struct kk_seg_info *k = &kk_seg_stats[best].key;
++         fprintf(stderr, "KK SEG   %6.1f ms/s  %c %4ux%-4u colors %u depth %u: %5.1f/s, %6.1f draws each\n",
++                 kk_seg_stats[best].ms / span, k->kind ? k->kind : '?', k->w, k->h, k->colors, k->depth,
++                 kk_seg_stats[best].count / span, (double)kk_seg_stats[best].draws / kk_seg_stats[best].count);
++         kk_seg_stats[best].count = 0;
++      }
++      memset(kk_seg_stats, 0, sizeof(kk_seg_stats));
++      kk_seg_segments = 0;
++      kk_seg_window = data->gpu_end;
++   }
++   simple_mtx_unlock(&kk_gpu_times_mutex);
++   free(fb);
  }
  
  static void
-@@ -98,8 +100,10 @@ kk_queue_commit(struct kk_queue *queue, struct kk_cmd_buffer *cmd,
+@@ -95,11 +212,32 @@ kk_queue_commit(struct kk_queue *queue, struct kk_cmd_buffer *cmd,
+ {
+    assert(kk_cmd_buffer_has_work(cmd));
+ 
++   const unsigned n = util_dynarray_num_elements(&cmd->metal.segments, mtl_command_buffer *);
++   if (kk_gpu_times.on < 0)
++      kk_gpu_times_note(0.0, 0.0); /* reads MESA_KK_GPU_TIMES */
++   if (kk_gpu_times.on == 2 && callback == commit_callback &&
++       util_dynarray_num_elements(&cmd->metal.seg_info, struct kk_seg_info) == n) {
++      mtl_command_buffer **cbs = util_dynarray_begin(&cmd->metal.segments);
++      const struct kk_seg_info *infos = util_dynarray_begin(&cmd->metal.seg_info);
++      for (unsigned i = 0; i < n; ++i) {
++         struct kk_seg_feedback *fb = malloc(sizeof(*fb));
++         fb->dev = user_data;
++         fb->info = infos[i];
++         mtl_commit_options *options = mtl_new_commit_options();
++         mtl_commit_options_add_feedback_handler(options, kk_seg_callback, fb);
++         mtl_command_queue_commit(queue->mtl_handle, &cbs[i], 1, options);
++         mtl_release(options);
++      }
++      return;
++   }
++
     mtl_commit_options *options = mtl_new_commit_options();
     mtl_commit_options_add_feedback_handler(options, callback, user_data);
  

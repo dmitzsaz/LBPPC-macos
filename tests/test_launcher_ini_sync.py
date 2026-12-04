@@ -20,9 +20,6 @@ else:
     SKIP = None
 
 
-MAC_30_ONLY = unittest.skipIf(sys.platform == 'darwin', 'macOS: 30 only (no extra frames)')
-
-
 class LauncherFiles(unittest.TestCase):
     """launcher.json and lbppc.ini in a temporary folder."""
     NAMES = ('DATA', 'USER', 'SETTINGS', 'INI')
@@ -56,7 +53,6 @@ class LauncherFiles(unittest.TestCase):
 
 @unittest.skipIf(L is None, SKIP)
 class IniSyncTest(LauncherFiles):
-    @MAC_30_ONLY
     def test_in_game_change_is_kept(self):
         self.launcher_json(frame_gen='off')
         L.INI.write_text('show_fps=1\nframe_gen=off\nframe_rate_limit=30\n', encoding='utf-8')
@@ -131,7 +127,6 @@ class IniSyncTest(LauncherFiles):
         L.save_settings(settings)
         self.assertEqual(self.ini()['frame_rate_limit'], '144')
 
-    @MAC_30_ONLY
     def test_default_60_not_written(self):
         settings = L.load_settings()  # a new install: no files
         self.assertEqual(settings['frame_rate'], '60')
@@ -140,7 +135,6 @@ class IniSyncTest(LauncherFiles):
         self.assertIn('frame_gen', self.ini())
         self.assertEqual(json.loads(L.SETTINGS.read_text())['frame_rate_default'], '60')
 
-    @MAC_30_ONLY
     def test_written_by_default_30_is_dropped_once(self):
         # 0.1.7-beta1 / 0.2.0-beta1 wrote frame_rate_limit=30 on every save; their launcher.json has no marker.
         L.SETTINGS.write_text(json.dumps({'frame_gen': 'dlss', 'frame_rate': '30'}), encoding='utf-8')
@@ -157,14 +151,12 @@ class IniSyncTest(LauncherFiles):
         self.assertEqual(L.load_settings()['frame_rate'], '30')
         self.assertEqual(self.ini()['frame_rate_limit'], '30')
 
-    @MAC_30_ONLY
     def test_explicit_30_with_marker_stays(self):
         self.launcher_json()
         L.INI.write_text('frame_rate_limit=30\n', encoding='utf-8')
         self.assertEqual(L.load_settings()['frame_rate'], '30')
         self.assertEqual(self.ini()['frame_rate_limit'], '30')
 
-    @MAC_30_ONLY
     def test_other_limits_survive_the_migration(self):
         L.SETTINGS.write_text(json.dumps({'frame_rate': '120'}), encoding='utf-8')
         L.INI.write_text('frame_rate_limit=120\n', encoding='utf-8')
@@ -187,7 +179,6 @@ class DefaultsTest(LauncherFiles):
         L.UC.UE.default_choice = self.default_choice
         super().tearDown()
 
-    @MAC_30_ONLY
     def test_new_install_defaults(self):
         settings = L.load_settings()  # no launcher.json, no lbppc.ini
         self.assertEqual((settings['frame_gen'], settings['resolution'], settings['frame_rate']),

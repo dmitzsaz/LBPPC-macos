@@ -219,7 +219,10 @@ private:
         RenderState state;
         u32 scene_size = 0;
         std::array<float, 2> target_scale{};
+        bool layered_target = false;
     } begin_memo;
+    /// lbppc: color target 0 is bound as the whole array; the draw's slice is its layer (key.layered).
+    bool layered_target = false;
     u64 begin_memo_hits = 0, begin_memo_misses = 0;
     void Resolve();
     void DepthStencilCopy(bool is_depth, bool is_stencil);

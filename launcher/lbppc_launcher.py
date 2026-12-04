@@ -111,8 +111,6 @@ FRAME_RATES = {'rate60': '60', 'rate120': '120', 'rate0': '0'}  # launcher.json 
 FRAME_RATE_CUSTOM = 'custom'
 # frame_rate_limit when lbppc.ini has no line (scripts/frame_rate_env.py DEFAULT_LIMIT, BbSettings::FrameRateDefault).
 FRAME_RATE_DEFAULT = '60'
-if sys.platform == 'darwin':  # the extra-frame hooks are in the Windows build only (scripts/frame_rate_env.py)
-    FRAME_RATE_LIST, FRAME_RATE_DEFAULT = FRAME_RATE_LIST[:1], '30'
 OPTIONS = [('resolution', N_('Resolution'), RESOLUTIONS,
             N_('Lower runs faster; wider than 16:9 shows more.')),
            ('display', N_('Display mode'), DISPLAY_MODES,
@@ -648,6 +646,101 @@ def activate(window):
         pass
 
 
+# macOS: cards are drawn inside the launcher's window (EmbeddedCard), not in borderless windows of their own: how
+# macOS orders those and passes them clicks differs between Tk and macOS versions (a card under its shade took no
+# clicks, or stayed over every program). LBPPC_CARD_WINDOWS=1: windows as elsewhere.
+EMBED_CARDS = sys.platform == 'darwin' and os.environ.get('LBPPC_CARD_WINDOWS') != '1'
+
+
+class EmbeddedCard:
+    """A card's "window" inside the launcher: a frame placed over its content, with the toplevel calls the cards
+    make (geometry in screen coordinates, attributes, protocol...) mapped onto it or ignored. Key bindings go to a
+    bindtag of its own, put in place of the launcher's on every widget in it (the launcher's own keys stay out)."""
+
+    def __init__(self, launcher):
+        self.launcher = launcher
+        self.frame = tk.Frame(launcher, bd=0, highlightthickness=0, bg=BG)
+        self.tag = f'card{id(self)}'
+        self.x = self.y = 0
+        self.size = None
+        self.shown = False
+
+    def __getattr__(self, name):  # after, grab_set, focus_force, winfo_*, tk, _w, children...: the frame's
+        return getattr(self.frame, name)
+
+    def geometry(self, spec=None):
+        if spec is None:
+            return f'{self.frame.winfo_width()}x{self.frame.winfo_height()}+{self.x}+{self.y}'
+        match = re.fullmatch(r'(?:(\d+)x(\d+))?([+-]-?\d+)([+-]-?\d+)', spec)
+        if not match:
+            return ''
+        if match.group(1):
+            self.size = (int(match.group(1)), int(match.group(2)))
+        self.x = int(match.group(3)) - self.launcher.winfo_rootx()
+        self.y = int(match.group(4)) - self.launcher.winfo_rooty()
+        if self.shown:
+            self.place()
+        return ''
+
+    def place(self):
+        options = {'x': self.x, 'y': self.y}
+        if self.size:
+            options.update(width=self.size[0], height=self.size[1])
+        self.frame.place(**options)
+        self.frame.lift()
+
+    def retag(self, widget=None):
+        """The card's bindtag in place of the launcher's on the frame and every widget in it."""
+        widget = widget or self.frame
+        top = str(self.launcher)
+        tags = [self.tag if tag == top else tag for tag in widget.bindtags()]
+        if self.tag not in tags:
+            tags.insert(-1, self.tag)
+        widget.bindtags(tuple(tags))
+        for child in widget.winfo_children():
+            self.retag(child)
+
+    def deiconify(self):
+        self.shown = True
+        self.retag()
+        self.place()
+
+    def withdraw(self):
+        self.shown = False
+        self.frame.place_forget()
+
+    def bind(self, sequence=None, func=None, add=None):
+        return self.frame.bind_class(self.tag, sequence, func, add)
+
+    def attributes(self, *args):
+        return ''
+
+    def overrideredirect(self, *args):
+        return ''
+
+    def transient(self, *args):
+        return ''
+
+    def protocol(self, *args):
+        return ''
+
+    def configure(self, **options):
+        options.pop('bg', None)
+        options.pop('background', None)
+        if options:
+            self.frame.configure(**options)
+
+    def destroy(self):
+        self.frame.destroy()
+
+
+class NoShade:
+    """macOS embedded cards: the launcher is not dimmed (a window over it is what failed)."""
+
+    def __getattr__(self, name):
+        return lambda *args, **kwargs: ''
+
+
 class Scene(tk.Canvas):
     """A canvas the launcher's look is drawn on: images placed at fixed spots (Tk keeps a reference to each),
     tabs that act as buttons, text, and real widgets (fields, dropdowns) on top."""
@@ -789,6 +882,8 @@ class BetaNotice:
         lx, ly = launcher.winfo_rootx(), launcher.winfo_rooty()
         lw, lh = launcher.winfo_width(), launcher.winfo_height()
         self.H = card.height
+        if EMBED_CARDS:
+            return self.open_embedded(card)
         # The launcher dimmed: a black window over it, faded in.
         self.shade = shade = tk.Toplevel(launcher)
         shade.withdraw()
@@ -825,6 +920,23 @@ class BetaNotice:
         launcher.card = self  # one card at a time (Launcher.show_update waits for it)
         return scene
 
+    def open_embedded(self, card):
+        """macOS: the card inside the launcher's window (EmbeddedCard); the launcher is not dimmed."""
+        launcher = self.launcher
+        lx, ly = launcher.winfo_rootx(), launcher.winfo_rooty()
+        lw, lh = launcher.winfo_width(), launcher.winfo_height()
+        self.shade = NoShade()
+        self.window = window = EmbeddedCard(launcher)
+        self.scene = scene = Scene(window.frame, self.W, self.H)
+        scene.pack(fill='both', expand=True)
+        scene.image('card', card, 0, 0)
+        self.x = lx + (lw - ui_scale.s(self.W)) // 2
+        self.y = ly + max(0, (lh - ui_scale.s(self.H)) // 2 - 20)
+        window.geometry(f'{ui_scale.s(self.W)}x{ui_scale.s(self.H)}+{self.x}+{self.y + 18}')
+        window.bind('<Escape>', lambda _e: self.close())
+        launcher.card = self  # one card at a time (Launcher.show_update waits for it)
+        return scene
+
     LOGO = 112  # its shadow's room included: the globe is 84
 
     def add_logo(self, scene):
@@ -836,6 +948,12 @@ class BetaNotice:
 
     def present(self):
         shade, window, launcher = self.shade, self.window, self.launcher
+        if EMBED_CARDS:
+            window.deiconify()
+            window.focus_force()
+            window.grab_set()
+            self.animate(0, opening=True)
+            return
         if sys.platform == 'darwin' and not launcher.focus_get():
             # macOS: a window shown before the program is the active one is never drawn (the first card, at
             # start): it comes when the launcher is activated.
@@ -880,6 +998,9 @@ class BetaNotice:
         or message dialog closes, or when it is clicked in the taskbar: the card, which keeps the input, was left
         underneath it and the launcher looked frozen."""
         if self.closing:
+            return
+        if EMBED_CARDS:
+            self.window.place()
             return
         try:
             self.shade.tk.call('raise', self.shade._w, self.launcher._w)

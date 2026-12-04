@@ -66,7 +66,11 @@ private:
     void StatsAt(u32 query, u64 key);
 
     static constexpr u32 NumSlices = 4;
+#ifdef __APPLE__
+    static constexpr u32 SliceQueries = 1024; // lbppc: Metal counter heaps hold at most 4096 samples
+#else
     static constexpr u32 SliceQueries = 4096;
+#endif
     static inline GpuProfiler* instance_ptr = nullptr;
 
     vk::Device device;

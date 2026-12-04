@@ -22,6 +22,7 @@ reason.
 import math
 import os
 import re
+import sys
 from pathlib import Path
 
 KEY = 'upscaling'
@@ -43,6 +44,9 @@ AVAILABILITY_FILE = 'upscalers.ini'
 DLSS_BRIDGES = ('lbppc_dlss.dll', 'bbport_dlss.dll')
 DLSS_RUNTIME = 'nvngx_dlss.dll'
 NVIDIA, AMD = 0x10de, 0x1002
+# lbppc: macOS (Apple GPU, KosmicKrisp): FSR 3.1 when the player never chose. With the scene at 1280x720 for a
+# 1920x1080 output, LBP3's intro level holds 60 fps on an M4 (51 drawn at 1080p), the HUD stays sharp.
+APPLE_GPU = sys.platform == 'darwin'
 
 
 def read_ini(ini: Path) -> dict:
@@ -168,6 +172,8 @@ def default_choice(data_dir: Path, game_dir=None, adapters=None) -> str:
     Radeon RX 9000), else Off. Before it (a new install): DLSS when Windows lists an NVIDIA RTX adapter and the DLSS
     files are there, else Off (FSR 4 waits for the game's own check, so a first start never asks for one that
     falls back to FSR 3.1). `adapters`: the adapters' names (tests); default gpu_adapters()."""
+    if APPLE_GPU:
+        return 'fsr3'
     found = availability(data_dir)
     if found:
         gpu = game_gpu(data_dir)

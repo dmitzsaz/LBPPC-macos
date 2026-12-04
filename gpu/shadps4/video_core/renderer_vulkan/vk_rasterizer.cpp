@@ -40,6 +40,7 @@
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
 #include "video_core/renderer_vulkan/vk_gpu_profiler.h"
 #include "lbp3_threads.h"
+#include "lbppc_markers.h"
 #include "video_core/renderer_vulkan/vk_runtime.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_shader_hle.h"
@@ -1373,6 +1374,9 @@ static bool DrawDiffDispatch(const ComputePipeline* pipeline, const AmdGpu::Comp
 
 void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* prepared) {
     RENDERER_TRACE;
+    if (LbppcMarkers::SkipDraw()) { // lbppc: a skipped phase of the frame (lbppc_markers.h)
+        return;
+    }
     // (merge G1: BB_EARLY_SUBMIT, off by default, went with their draw pipe.)
     BbStats::draws.fetch_add(1, std::memory_order_relaxed);
     if (lbppc_particle_depth.load(std::memory_order_relaxed) > 0) {
@@ -2944,7 +2948,10 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     const u32 num_indices = regs.num_indices;
     const u32 num_instances = regs.num_instances.NumInstances();
     const u32 first_vertex = vertex_offset;
-    const u32 first_instance = instance_offset;
+    // lbppc (layered targets): the first instance is the layer the vertex shader writes (0: a one-slice view).
+    const u32 first_instance = pipeline->GetGraphicsKey().layered
+                                   ? (layered_target ? u32(Regs().color_buffers[0].view.slice_start) : 0u)
+                                   : instance_offset;
     u32 crumb = 0;
     if (Crumbs::PerDraw()) {
         const auto* ps_stage = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
@@ -6003,6 +6010,7 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
             attachment_feedback_loop = false;
             push_data.scene_size = begin_memo.scene_size;
             target_scale = begin_memo.target_scale;
+            layered_target = begin_memo.layered_target;
             return begin_memo.state;
         }
         ++begin_memo_misses;
@@ -6019,7 +6027,7 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
         if (!clears) {
             // Recomputed after the full path: it may have started the scene (scene_started).
             begin_memo = {true, MakeBeginSignature(pipeline), state, push_data.scene_size,
-                          target_scale};
+                          target_scale, layered_target};
         }
     }
     return state;
@@ -6178,8 +6186,28 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
         }
         texture_cache.UpdateImage(image_id);
         runtime.SetBackingSamples(image, key.color_samples[cb]);
-        const auto& image_view = texture_cache.FindRenderTarget(image_id, desc);
-        const auto slice = image_view.info.range.base.layer;
+        // lbppc (layered targets, key.layered): the whole array is the attachment and the draw's slice its layer,
+        // so the draws into its slices share one pass. Not for a slice cleared now (the clear would cover every
+        // layer), nor one the draw also samples.
+        auto view_desc = desc;
+        if (cb == 0) {
+            layered_target = false;
+        }
+        if (cb == 0 && key.layered && !reduced && !image->binding.is_bound &&
+            desc.view_info.range.extent.layers == 1) {
+            const u32 total = image->info.props.is_volume ? image->info.size.depth : image->info.resources.layers;
+            const auto& target = regs.color_buffers[cb];
+            if (total > 1 && desc.view_info.range.base.layer < total &&
+                !texture_cache.IsMetaCleared(target.CmaskAddress(), desc.view_info.range.base.layer) &&
+                !pending_target_clears.contains(target.Address())) {
+                view_desc.view_info.range.base.layer = 0;
+                view_desc.view_info.range.extent.layers = total;
+                view_desc.view_info.type = AmdGpu::ImageType::Color2DArray;
+                layered_target = true;
+            }
+        }
+        const auto& image_view = texture_cache.FindRenderTarget(image_id, view_desc);
+        const auto slice = desc.view_info.range.base.layer;
         const auto mip = image_view.info.range.base.level;
 
         const auto& col_buf = regs.color_buffers[cb];
@@ -6279,7 +6307,7 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
                                              vk::PipelineStageFlagBits2::eColorAttachmentOutput,
                                              vk::AccessFlagBits2::eColorAttachmentWrite |
                                                  vk::AccessFlagBits2::eColorAttachmentRead,
-                                             desc.view_info.range);
+                                             view_desc.view_info.range);
         }
 
         state.width = std::min<u32>(state.width, std::max(image->info.size.width >> mip, 1u));

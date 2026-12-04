@@ -122,14 +122,17 @@
 #ifdef _WIN32
 #include <windows.h>
 #else
+#ifdef __APPLE__
+#include "compat_win32_mem.h" /* lbppc: the Win32 calls below, on macOS */
+#endif
 #include <sys/mman.h>
 #include <time.h>
 #include <unistd.h>
 #endif
 
-/* lbppc (merge step S1): Windows only for now. Their file uses Win32 in places throughout (files, page guards, threads);
- * the Linux build gets the stubs at the end (nothing installed, as mode 0). */
-#ifdef _WIN32
+/* lbppc (merge step S1): Windows and macOS (compat_win32_mem.h) for now. Their file uses Win32 in places throughout
+ * (files, page guards, threads); the Linux build gets the stubs at the end (nothing installed, as mode 0). */
+#if defined(_WIN32) || defined(__APPLE__)
 
 /* ---- guest addresses (eboot vaddr = image offset) ---- */
 enum {
@@ -3622,9 +3625,14 @@ ABI float f107_noise_c(float x, float y, float z) {
     return ((NoiseFn)(void *)f107_noise_tramp)(x, y, z);
 }
 /* entry from the patched guest function: the guest noise only clobbers xmm0-14 / rax rcx rdx rsi rdi r8-r10, so xmm15 and r11 are kept */
-__asm__(".text\n.globl f107_noise_entry\nf107_noise_entry:\n"
+#ifdef __APPLE__ /* lbppc: Mach-O symbols carry a leading underscore */
+#define F107_ASM_SYM(name) "_" #name
+#else
+#define F107_ASM_SYM(name) #name
+#endif
+__asm__(".text\n.globl " F107_ASM_SYM(f107_noise_entry) "\n" F107_ASM_SYM(f107_noise_entry) ":\n"
         "    push %r11\n    sub $16, %rsp\n    movups %xmm15, (%rsp)\n"
-        "    call f107_noise_c\n"
+        "    call " F107_ASM_SYM(f107_noise_c) "\n"
         "    movups (%rsp), %xmm15\n    add $16, %rsp\n    pop %r11\n    ret\n");
 extern void f107_noise_entry(void);
 static void f104c_stats(void) {
@@ -4996,7 +5004,7 @@ static int bonedump_left;
 static int mem_readable(uint64_t a, size_t len) {
     if (a < 0x10000 || (a & 7)) return 0;
     if (memq && runtime_memory_is_readable((uintptr_t)a, len)) { ++memq_fast; return 1; }
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__APPLE__)
     const double t0 = log_stats ? now_ms() : 0.0;
     ++memq_slow;
     MEMORY_BASIC_INFORMATION mbi;
@@ -5676,7 +5684,7 @@ static int b4h_stepf(uint32_t x0, uint32_t x1, uint32_t *step) {
 }
 static void b4b_heap_present(char kind) {
     if (!b4h_want) return;
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__APPLE__)
     if (b4h_have == 0) {
         b4h_free(); size_t total = 0;
         for (uint64_t a = 0x1000000000ull; a < 0x1100000000ull && b4h_nreg < 64;) {
@@ -5801,6 +5809,7 @@ static void b5_gate(int i, int after) { /* around every extra-pass call (CALL); 
 }
 static void run_mid(uint64_t game, float alpha, int objects, double t_start) {
     const unsigned m = mid_mask & ~extra_skip_mids();
+    lbp3gpu_extra_pass(1); /* lbppc: its submissions skip the volume lighting (gpu/shim/lbppc_markers.h) */
     /* CALL(i, id, ...): extra-pass call i (extra_calls index) = mid step id; the probe window and
      * the held clocks (T) bracket it even when it does not run. */
 #define CALL(i, id, ...) do { b5_gate(i, 0); probe_at(i, 0); held_before(i); ui_hold_before(i); if (m & (1u << (id))) { __VA_ARGS__; } b5_gate(i, 1); \
@@ -5879,6 +5888,7 @@ static void run_mid(uint64_t game, float alpha, int objects, double t_start) {
     f87_sample(2);
     ps_t[2] = now_ms();
     if (do_flip) ((FlipFn)GADDR(G_FLIP))(1);
+    lbp3gpu_extra_pass(0);
     ps_t[3] = now_ms();
     if (hide_flip) flip_state_restore(&fs);
     held_after(EX_FLIP);
@@ -6307,7 +6317,7 @@ static void fe_pose_lerp(const Mat16 *a, const Mat16 *b, Mat16 *out, uint32_t n)
         if (!memcmp(&a[i], &b[i], sizeof(Mat16)) || !matrix_mid(&a[i], &b[i], fe_real_t, obj_cut, 0.7071f, &out[i])) out[i] = b[i];
 }
 static void fe_pose_scan(const FePose *r) { /* FEANIM 's' (diagnostics): copies of a blended bone matrix near the pose heap */
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__APPLE__)
     const Mat16 *want = &r->mid_l[r->n > 1 ? 1 : 0];
     int nh = 0;
     MEMORY_BASIC_INFORMATION mbi;
@@ -8259,7 +8269,10 @@ static void *alloc_near_search(size_t bytes) {
 #else
             void *p = mmap((void *)candidates[k], bytes, PROT_READ | PROT_WRITE,
                            MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
-            if (p != MAP_FAILED) return p;
+            if (p == (void *)candidates[k]) return p;
+            /* macOS has no MAP_FIXED_NOREPLACE (compat_posix.h makes it 0): the address is a hint only, and
+             * memory anywhere else is out of the hooks' reach. */
+            if (p != MAP_FAILED) munmap(p, bytes);
 #endif
         }
     }
@@ -9797,7 +9810,7 @@ static int f115_install_mvp_log(unsigned char *stubs) { /* 48 bytes per site */
         emit_jump(c + 33, (const void *)lbp3_f115_mvp_hook);
         if (retarget_call(s, c)) ++n;
     }
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__APPLE__)
     DWORD old; VirtualProtect(stubs, 0x1000, PAGE_EXECUTE_READ, &old); FlushInstructionCache(GetCurrentProcess(), stubs, 0x1000);
 #endif
     return n;
@@ -9931,7 +9944,7 @@ static int b6_install_age(void) {
         c[k++] = 0xe9; { const int32_t r = (int32_t)back; memcpy(c + k, &r, 4); k += 4; }
     }
     unsigned char *hook = emit_jump(st + 0x100, (const void *)lbp3_cb_draw_hook);
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__APPLE__)
     DWORD old; VirtualProtect(st, 0x1000, PAGE_EXECUTE_READ, &old); FlushInstructionCache(GetCurrentProcess(), st, 0x1000);
 #endif
     for (int i = 0; i < 3; ++i) {
@@ -10730,7 +10743,7 @@ static void tp_state_probe_install(void) {
     unsigned char *stub = alloc_near(4096);
     if (!stub) return;
     emit_jump(stub, (const void *)tp_state_probe);
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__APPLE__)
     DWORD old;
     VirtualProtect(stub, 4096, PAGE_EXECUTE_READ, &old);
     FlushInstructionCache(GetCurrentProcess(), stub, 4096);
@@ -10770,7 +10783,7 @@ static void tp_guard_install(void) {
     unsigned char *stub = alloc_near(4096);
     if (!stub) return;
     emit_jump(stub, (const void *)tp_script_state_hook);
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__APPLE__)
     DWORD old;
     VirtualProtect(stub, 4096, PAGE_EXECUTE_READ, &old);
     FlushInstructionCache(GetCurrentProcess(), stub, 4096);
@@ -12617,7 +12630,7 @@ int runtime_lbp3_report_context(char *out, size_t size) {
                       fc.on, fc.pos[0], fc.pos[1], fc.pos[2], fc.yaw, fc.pitch);
     return n;
 }
-#else /* !_WIN32: lbppc (merge step S1) */
+#else /* Linux: lbppc (merge step S1) */
 void runtime_lbp3_60fps_install(unsigned char *image, uint64_t size) {
     (void)image; (void)size;
     if (getenv("LBP3_60FPS") || getenv("LBP3_FREECAM")) printf("LBP3 60fps: not in the Linux build yet (nothing installed)\n");

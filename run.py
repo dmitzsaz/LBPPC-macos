@@ -444,6 +444,10 @@ def main(argv):
         # LBPPC_SIM_DIVIDE that keep the sort keys numbers stay on as a safety net.
         env.setdefault('LBPPC_SORT_KEYS_FIX', '1')
         env.setdefault('LBPPC_SPU_NAN_GUARD', '1')
+        # The images LBP3 reads back every frame (three small ones in its intro level) are written to guest memory
+        # by a thread of their own, after the GPU, and the GPU thread goes on with the frame: waiting for them
+        # there held the GPU thread and the GPU to one at a time (intro level 22.6 -> 30 FPS on an M4).
+        env.setdefault('LBPPC_ASYNC_DOWNLOADS', '1')
     # A compute shader of LBP3's overwrites render targets' memory as a storage buffer (clears, scratch memory
     # reused for other pictures). By default such a write reaches the images there as on the PS4: what the GPU
     # drew into them is written back to the buffer first, and they reload from it after (BufferWriteImageSync

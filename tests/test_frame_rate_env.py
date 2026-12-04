@@ -9,11 +9,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import frame_rate_env  # noqa: E402
 
 
-MAC = sys.platform == 'darwin'
-
-
-@unittest.skipIf(MAC, 'macOS: no extra frames (MacTest)')
 class FrameRateEnvTest(unittest.TestCase):
+    def setUp(self):
+        saved = frame_rate_env.TIMER_PACING
+        frame_rate_env.TIMER_PACING = False  # the vblank pacing these tests check (MacTest: the timer)
+        self.addCleanup(setattr, frame_rate_env, 'TIMER_PACING', saved)
+
     def ini(self, text):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
@@ -249,18 +250,21 @@ class FrameRateEnvTest(unittest.TestCase):
         self.assertIn('extra frames on', frame_rate_env.apply(env, ini))
 
 
-@unittest.skipUnless(MAC, 'macOS only')
 class MacTest(unittest.TestCase):
-    def test_no_extra_frames(self):
-        # lbppc: the extra-frame hooks are in the Windows build only: any limit keeps LBPPC's 30 FPS pacing.
+    def test_timer_pacing(self):
+        saved = frame_rate_env.TIMER_PACING
+        frame_rate_env.TIMER_PACING = True
+        self.addCleanup(setattr, frame_rate_env, 'TIMER_PACING', saved)
+        # lbppc: KosmicKrisp presents with FIFO only: the extra frames are paced by LBPPC's 480 Hz vblank and a timer.
         with tempfile.TemporaryDirectory() as folder:
-            for text in ('', 'frame_rate_limit=60\n', 'frame_rate_limit=-1\n'):
+            for text, fps_limit in (('', '60'), ('frame_rate_limit=120\n', '120'), ('frame_rate_limit=0\n', '60'),
+                                    ('frame_rate_limit=-1\n', '0')):
                 ini = Path(folder) / 'lbppc.ini'
                 ini.write_text(text, encoding='utf-8')
                 env = {}
                 frame_rate_env.session(env, ini)
-                self.assertNotIn('LBPPC_60FPS', env)
-                self.assertEqual((env['BB_VBLANK_HZ'], env['BB_FPS_LIMIT']), ('0', '30'))
+                self.assertIn('LBPPC_60FPS', env)
+                self.assertEqual((env['BB_VBLANK_HZ'], env['BB_FPS_LIMIT']), ('0', fps_limit))
 
 
 if __name__ == '__main__':

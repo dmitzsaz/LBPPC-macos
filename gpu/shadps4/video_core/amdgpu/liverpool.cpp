@@ -26,6 +26,8 @@
 #include "core/memory.h"
 #include "core/platform.h"
 #include "video_core/amdgpu/liverpool.h"
+#include "lbppc_mac_prof.h"
+#include "lbppc_markers.h"
 #include "video_core/buffer_cache/lbppc_drawpos.h"
 #include "lbp3_write_log.h"
 #include "video_core/amdgpu/pm4_cmds.h"
@@ -142,6 +144,7 @@ bool ComputeReleaseFlush() {
 
 void Liverpool::Process(std::stop_token stoken) {
     Common::SetCurrentThreadName("shadPS4:GpuCommandProcessor");
+    LbppcMacProf::RegisterThisThread("GPU command thread"); // lbppc: LBPPC_MAC_PROF (macOS diagnostics)
 #if !defined(_WIN32) && !defined(__APPLE__)
     if (clockid_t clock; pthread_getcpuclockid(pthread_self(), &clock) == 0) {
         Lbp3Stats::gpu_thread_clock.store(static_cast<int>(clock));
@@ -507,6 +510,17 @@ void RunWriteData(Vulkan::Rasterizer& rasterizer, const u8* data) {
     Lbp3Stats::NoteLabel(); // F43 Step 0 (Option B estimate)
     const auto* header = reinterpret_cast<const PM4Header*>(data);
     const auto* write_data = reinterpret_cast<const PM4CmdWriteData*>(data);
+    // lbppc (LBPPC_ASYNC_DOWNLOADS): after the labels and download bytes queued before it, as they are, without
+    // the GPU thread waiting for the GPU (measured in LBP3's intro level: 60% of that thread's time).
+    if (LbppcAsyncDownloads::Enabled() && !Lbp3Toggle::Disabled(Lbp3Toggle::RecorderFences)) {
+        const u64 address = write_data->Address<u64>();
+        std::vector<u32> words(write_data->data, write_data->data + (header->type3.count.Value() - 2));
+        rasterizer.SignalAfterHostCopies([address, words = std::move(words)] {
+            Lbp3WriteLog::Note(address, words.data(), words.size() * sizeof(u32), Lbp3WriteLog::WriteData);
+            std::memcpy(reinterpret_cast<void*>(address), words.data(), words.size() * sizeof(u32));
+        });
+        return;
+    }
     // Copies deferred to the recording thread, and fences deferred to it (RecorderFences),
     // precede writes the guest sees.
     rasterizer.WaitHostCopies();
@@ -646,9 +660,22 @@ void RunEventWriteEos(Vulkan::Rasterizer& rasterizer, const u8* data) {
 }
 } // namespace
 
+bool Liverpool::FenceWritten(const PendingFence& fence) const {
+    // lbppc: reached by the recording thread is not written yet when the label waits for the GPU
+    // (LBPPC_ASYNC_DOWNLOADS: labels after downloads are written once those are in guest memory).
+    if (!rasterizer->DrawPipeReached(fence.position)) {
+        return false;
+    }
+    u64 now = 0;
+    std::memcpy(&now, reinterpret_cast<const void*>(fence.address), fence.num_bytes);
+    const u64 mask = fence.num_bytes >= 8 ? ~0ull : (1ull << (fence.num_bytes * 8)) - 1;
+    return (now & mask) == (fence.data & mask);
+}
+
 void Liverpool::NotePendingFences(const auto& event) {
     const u64 position = rasterizer->DrawPipeHead();
-    while (!pending_fences.empty() && rasterizer->DrawPipeReached(pending_fences.front().position)) {
+    while (!pending_fences.empty() &&
+           (FenceWritten(pending_fences.front()) || pending_fences.size() > 512)) {
         pending_fences.pop_front();
     }
     constexpr bool is_eop = requires { event.SignalFence([](void*, u64, u32) {}, [] {}); };
@@ -679,10 +706,10 @@ void Liverpool::NotePendingWrite(const PM4CmdWriteData& write_data, u32 num_byte
 
 bool Liverpool::PendingFenceValue(VAddr address, u32& value) {
     for (auto it = pending_fences.rbegin(); it != pending_fences.rend(); ++it) {
-        if (rasterizer->DrawPipeReached(it->position)) {
-            break; // written already: memory holds it (or a later write)
-        }
         if (address >= it->address && address + sizeof(u32) <= it->address + it->num_bytes) {
+            if (FenceWritten(*it)) {
+                break; // written already: memory holds it (or a later write)
+            }
             u64 data = it->data;
             value = static_cast<u32>(data >> ((address - it->address) * 8));
             return true;
@@ -1003,8 +1030,11 @@ void ScanDcb(std::span<const u32> dcb, int depth) {
 } // namespace
 
 Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<const u32> ccb,
-                                           u64 seq) {
+                                           u64 seq, int extra) {
     FIBER_ENTER(dcb_task_name);
+    if (extra >= 0) {
+        LbppcMarkers::SetExtraFrame(extra == 1); // lbppc: lbppc_markers.h
+    }
     // Top-level buffers enqueued for the draw preparation workers (nested IBs are not).
     Vulkan::DrawPreparation* draw_prep =
         seq != NoSeq && rasterizer ? &rasterizer->GetDrawPreparation() : nullptr;
@@ -1092,6 +1122,10 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                     break;
                 }
                 case PM4CmdNop::PayloadType::DebugMarkerPush: {
+                    if (LbppcMarkers::Enabled()) { // lbppc: lbppc_markers.h
+                        LbppcMarkers::Push({reinterpret_cast<const char*>(&nop->data_block[1]),
+                                            size_t(nop->header.count.Value()) * 2});
+                    }
                     if (lbppc_particle_markers) {
                         const auto marker_sz = nop->header.count.Value() * 2;
                         const std::string_view label{
@@ -1168,6 +1202,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                     break;
                 }
                 case PM4CmdNop::PayloadType::DebugMarkerPop: {
+                    LbppcMarkers::Pop(); // lbppc: lbppc_markers.h
                     if (lbppc_particle_markers && !lbppc_marker_stack.empty()) {
                         if (lbppc_marker_stack.back()) {
                             lbppc_particle_depth.fetch_sub(1, std::memory_order_relaxed);
@@ -1536,8 +1571,11 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
             }
             case PM4ItOpcode::EventWriteEos: {
                 const auto* event_eos = reinterpret_cast<const PM4CmdEventWriteEos*>(header);
+                // lbppc: run here, the label still waits for the downloads (LBPPC_ASYNC_DOWNLOADS): graphics
+                // waits for it take it as written (FenceWritten).
                 if (rasterizer &&
-                    rasterizer->RunInOrder(&RunEventWriteEos, event_eos, sizeof(*event_eos))) {
+                    (rasterizer->RunInOrder(&RunEventWriteEos, event_eos, sizeof(*event_eos)) ||
+                     LbppcAsyncDownloads::Enabled())) {
                     NotePendingFences(*event_eos);
                 }
                 break;
@@ -1545,7 +1583,8 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
             case PM4ItOpcode::EventWriteEop: {
                 const auto* event_eop = reinterpret_cast<const PM4CmdEventWriteEop*>(header);
                 if (rasterizer) {
-                    if (rasterizer->RunInOrder(&RunEventWriteEop, event_eop, sizeof(*event_eop))) {
+                    if (rasterizer->RunInOrder(&RunEventWriteEop, event_eop, sizeof(*event_eop)) ||
+                        LbppcAsyncDownloads::Enabled()) {
                         NotePendingFences(*event_eop);
                     }
                 } else {
@@ -1577,7 +1616,8 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                                            (count - 2) * sizeof(u32),
                                            Lbp3WriteLog::WriteDataIntent);
                     if (rasterizer->RunInOrder(&RunWriteData, header, (count + 1) * sizeof(u32),
-                                               Lbp3Toggle::PipelinedMemoryWrites)) {
+                                               Lbp3Toggle::PipelinedMemoryWrites) ||
+                        LbppcAsyncDownloads::Enabled()) { // lbppc: then written after the downloads queued
                         NotePendingWrite(*write_data, (count - 2) * sizeof(u32));
                         rasterizer->NotePendingGpuWrite(write_data->Address<VAddr>(),
                                                         (count - 2) * sizeof(u32));
@@ -2140,6 +2180,8 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
                 const ReleaseMemTask task{*release_mem, queue.pipe_id};
                 rasterizer->SignalAfterHostCopies([task] { SignalReleaseMem(task); });
                 compute_release_unflushed = true;
+                // lbppc: graphics waits for this label need the GPU order only, not the downloads.
+                NotePendingFences(*release_mem);
                 break;
             }
             // lbp3: copies deferred to the recording thread precede writes the guest sees, and
@@ -2252,7 +2294,7 @@ void Liverpool::SubmitGfx(std::span<const u32> dcb, std::span<const u32> ccb) {
             seq = gfx_submit_seq++;
             draw_prep->Enqueue(seq, std::move(prep_submission));
         }
-        auto task = ProcessGraphics(dcb, ccb, seq);
+        auto task = ProcessGraphics(dcb, ccb, seq, LbppcMarkers::ExtraPass() ? 1 : 0);
         queue.submits.emplace(task.handle);
     }
 

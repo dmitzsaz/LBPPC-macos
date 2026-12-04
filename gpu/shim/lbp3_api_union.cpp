@@ -9,6 +9,7 @@
 //   merge M-R8: the Players page's controller choice, keyboard player, background input and gyro sensitivity, the
 //     Discord row and the save-list chooser read the menu's settings (defaults = the behaviour above).
 
+#include "lbppc_markers.h"
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -161,6 +162,9 @@ int lbp3gpu_last_flip(int* handle, int* index, int64_t* arg) {
     *index = g_lbp3_last_flip_index.load();
     *arg = g_lbp3_last_flip_arg.load();
     return *handle >= 0 && *index >= 0;
+}
+void lbp3gpu_extra_pass(int on) {
+    LbppcMarkers::SetExtraPass(on != 0);
 }
 void lbp3gpu_discard_next_flip(int on) {
     Libraries::VideoOut::g_lbp3_discard_next_flip = on != 0;

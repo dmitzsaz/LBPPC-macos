@@ -76,6 +76,8 @@ int lbp3gpu_last_flip(int *handle, int *index, int64_t *arg);
 /* 60 fps test G: the guest's next submit-and-flip completes at once (flip status, flip event,
  * buffer labels) without being presented or waiting for a vblank. */
 void lbp3gpu_discard_next_flip(int on); /* 1 before that flip, 0 after it (a flip that never came) */
+/* lbppc: 1 while the 60 fps extra pass builds and submits its frame, 0 after its flip (lbppc_markers.h). */
+void lbp3gpu_extra_pass(int on);
 /* Present kind of the guest's next flip ('E' extra, 'R' real, 'S' single), printed by present dumps. */
 void lbp3gpu_mark_next_flip(int kind);
 /* LittleBigPlanet 3 free camera (gpu/shim/lbp3_freecam.cpp, src/runtime_lbp3_60fps.c): the menu / F7

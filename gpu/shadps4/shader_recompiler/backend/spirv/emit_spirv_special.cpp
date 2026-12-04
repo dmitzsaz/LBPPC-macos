@@ -224,6 +224,10 @@ void EmitEpilogue(EmitContext& ctx) {
     if (ctx.hw_stage == HwStage::Vertex && ctx.runtime_info.hw.vs.clip_disable) {
         ConvertPositionToClipSpace(ctx);
     }
+    if (ctx.hw_stage == HwStage::Vertex && ctx.runtime_info.hw.vs.layer_from_instance) {
+        // lbppc: layered targets: the slice is the instance index (the draw's first instance).
+        ctx.OpStore(ctx.output_layer, ctx.OpLoad(ctx.U32[1], ctx.instance_id));
+    }
 }
 
 void EmitDiscard(EmitContext& ctx) {

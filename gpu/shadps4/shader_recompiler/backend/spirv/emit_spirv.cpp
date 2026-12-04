@@ -357,7 +357,8 @@ void SetupCapabilities(const Info& info, const Profile& profile, const RuntimeIn
     }
     if (stage == SwStage::Vertex || stage == SwStage::TessellationControl ||
         stage == SwStage::TessellationEval) {
-        if (info.stores.GetAny(IR::Attribute::RenderTargetIndex)) {
+        if (info.stores.GetAny(IR::Attribute::RenderTargetIndex) ||
+            (ctx.hw_stage == HwStage::Vertex && ctx.runtime_info.hw.vs.layer_from_instance)) {
             ctx.AddCapability(spv::Capability::ShaderLayer);
         }
         if (info.stores.GetAny(IR::Attribute::ViewportIndex)) {

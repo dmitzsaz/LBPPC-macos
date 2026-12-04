@@ -31,9 +31,11 @@
 #include <time.h>
 #ifdef _WIN32
 #include <windows.h>
+#elif defined(__APPLE__)
+#include "compat_win32_mem.h" /* lbppc: VirtualQuery on macOS */
 #endif
-/* lbppc (merge step X1): Windows only, as the 60 fps file that calls it (runtime_lbp3_60fps.c); empty elsewhere. */
-#ifdef _WIN32
+/* lbppc (merge step X1): Windows and macOS, as the 60 fps file that calls it (runtime_lbp3_60fps.c); empty elsewhere. */
+#if defined(_WIN32) || defined(__APPLE__)
 
 #define RD64(a) (*(volatile uint64_t *)(uintptr_t)(a))
 #define RD32(a) (*(volatile uint32_t *)(uintptr_t)(a))
@@ -79,7 +81,7 @@ static double ms_now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &
 static int rd_ok(uint64_t a, uint64_t n) {
     if (a < 0x10000) return 0;
     if (runtime_memory_is_readable((uintptr_t)a, n)) return 1;
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__APPLE__)
     MEMORY_BASIC_INFORMATION mbi;
     if (!VirtualQuery((const void *)(uintptr_t)a, &mbi, sizeof(mbi))) return 0;
     if (mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) || !mbi.Protect) return 0;

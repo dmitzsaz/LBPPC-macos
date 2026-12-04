@@ -22,6 +22,8 @@
 #include "imgui/renderer/texture_manager.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
+#include "lbppc_mac_prof.h"
+#include "lbppc_markers.h"
 #include "lbp3_threads.h"
 
 namespace Vulkan {
@@ -72,6 +74,9 @@ void Scheduler::BeginRendering(const RenderState& new_state) {
     if (is_rendering && render_state == new_state) {
         return;
     }
+    LbppcMarkers::NotePass(new_state.width, new_state.height, new_state.num_color_attachments,
+                           bool(new_state.depth_stencil_attachment.image_view),
+                           render_state == new_state, __builtin_return_address(0)); // lbppc: LBPPC_PASS_STATS
     EndRendering();
     is_rendering = true;
     render_state = new_state;
@@ -405,6 +410,7 @@ void Scheduler::SyncRecording() {
 
 void Scheduler::RecorderThread(std::stop_token stoken) {
     Common::SetCurrentThreadName("lbp3:VkRecorder");
+    LbppcMacProf::RegisterThisThread("recorder"); // lbppc: LBPPC_MAC_PROF (macOS diagnostics)
     while (true) {
         // Spin briefly before sleeping: the next chunk usually follows within microseconds,
         // and a sleeping recorder costs the GPU thread a wake-up syscall per kick. With few

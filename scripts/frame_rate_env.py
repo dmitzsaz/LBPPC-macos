@@ -18,6 +18,8 @@ from pathlib import Path
 DEFAULT_MODE = '23'  # their default (lbp3_settings.h lbp3_60fps_mode: X, the full interpolation)
 DEFAULT_LIMIT = 60   # frame_rate_limit when lbppc.ini has no line (BbSettings::FrameRateDefault)
 MOUSE_CREATE_DEFAULT = '1'  # mouse_create when lbppc.ini has no line (0.2.0-beta2; BbSettings::Values::mouse_create)
+# lbppc: macOS (KosmicKrisp presents with FIFO only): extra frames are paced by LBPPC's 480 Hz vblank and a timer.
+TIMER_PACING = sys.platform == 'darwin'
 
 
 def online_at_30(env: dict) -> bool:
@@ -95,8 +97,6 @@ def read_limit(ini: Path) -> int:
 
 def apply(env: dict, ini: Path) -> str:
     """Sets the session's frame rate variables in env (before the 30 FPS defaults are set); returns a log line."""
-    if sys.platform == 'darwin':
-        return ''  # lbppc: the extra-frame hooks are in the Windows build only (src/runtime_lbp3_60fps.c): 30
     if env.get('LBPPC_FRAME_RATE_LIMIT'):
         try:
             limit = normalize(int(env['LBPPC_FRAME_RATE_LIMIT']))
@@ -137,6 +137,12 @@ def apply(env: dict, ini: Path) -> str:
     if env.get('LBPPC_FRAME_RATE_PACING') != 'keep':
         env['BB_VBLANK_HZ'] = '60'
         env['BB_FPS_LIMIT'] = '0'
+        if TIMER_PACING:
+            # lbppc: KosmicKrisp presents with FIFO only: paced to the display's vblanks, a pass a little over its
+            # frames waited for the next vblank (50 ms frames at the 30 the heavy scenes fall back to). LBPPC's
+            # 480 Hz vblank and the limit as a timer instead (the intro level: no frame over 40 ms).
+            env['BB_VBLANK_HZ'] = '0'
+            env['BB_FPS_LIMIT'] = str(limit) if limit > 0 else '60' if limit == 0 else '0'  # 0: the display's 60
     return f'Frame rate: limit {limit}, extra frames on (mode {env["LBPPC_60FPS"]}){with_fg}'
 
 

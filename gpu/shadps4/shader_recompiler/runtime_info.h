@@ -113,6 +113,9 @@ struct HwVertexRuntimeInfo {
     u32 user_clip_plane_mask{};
     /// lbp3: object motion vectors (G-buffer draws), see MotionVectors below.
     bool motion_vectors{};
+    /// lbppc: the layer drawn to is the instance index (the draw's first instance): draws into single slices of
+    /// an array share one layered render pass (Vulkan::Rasterizer, layered targets).
+    bool layer_from_instance{};
 
     bool operator==(const HwVertexRuntimeInfo& other) const noexcept = default;
 };

@@ -1474,6 +1474,14 @@ static void stub_pool_report(void) {
         printf("Patches: no code memory reserved near the image (%d places tried, error %lu); the image at %p\n",
                stub_pool_tries,stub_pool_error,(void *)image);
 }
+#else
+/* No pool: the runtime's low memory, which hands out the space above the image (LBPPC_LOW_BASE), as for the patches
+   (near_image_alloc_raw). NULL when it is not within reach (the caller searches). */
+void *runtime_hook_memory(size_t bytes) {
+    /* Executable too: several hook installers write stubs into it without protecting them afterwards there. */
+    void *p=runtime_low_map((bytes+4095)&~(size_t)4095,PROT_READ|PROT_WRITE|PROT_EXEC);
+    return p && (uintptr_t)p-(uintptr_t)image<0x70000000 ? p : NULL;
+}
 #endif
 /* Security: patch code is written once, while the game is set up, and is then made read-only and executable
  * (stub_memory_seal), so nothing can write code there later. A block whose stub keeps data it changes while the

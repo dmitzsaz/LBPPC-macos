@@ -79,6 +79,7 @@ struct Liverpool {
         u64 position;
     };
     std::deque<PendingFence> pending_fences;
+    bool FenceWritten(const PendingFence& fence) const;
     /// lbp3: a compute RELEASE_MEM ran since the last flush (Process submits it).
     bool compute_release_unflushed = false;
     void NotePendingFences(const auto& event);
@@ -229,7 +230,8 @@ private:
 
     using CmdBuffer = std::pair<std::span<const u32>, std::span<const u32>>;
     CmdBuffer CopyCmdBuffers(std::span<const u32> dcb, std::span<const u32> ccb);
-    Task ProcessGraphics(std::span<const u32> dcb, std::span<const u32> ccb, u64 seq = NoSeq);
+    /// `extra`: 1 an extra frame's submission, 0 not, -1 nested (lbppc_markers.h).
+    Task ProcessGraphics(std::span<const u32> dcb, std::span<const u32> ccb, u64 seq = NoSeq, int extra = -1);
     Task ProcessCeUpdate(std::span<const u32> ccb);
     template <bool is_indirect = false>
     Task ProcessCompute(std::span<const u32> acb, u32 vqid);
