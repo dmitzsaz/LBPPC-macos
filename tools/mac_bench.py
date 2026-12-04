@@ -4,7 +4,9 @@
 pad (BB_PAD_FILE), take pictures of the frame (LBPPC_SHOT_REQUEST), follow where the game is (the log's "Place:"
 lines) and measure frame pacing (the log's "Frame pacing:" / "FR:" / "Slow frame:" lines).
 
-  mac_bench.py serve [--fps 30|60] [--user DIR]     start the game; commands are read from <work>/cmd (one per line)
+  mac_bench.py serve [--fps 30|60] [--user DIR] [--save NAME]
+                                                    start the game; commands are read from <work>/cmd (one per line);
+                                                    the save is <work>/savedata-NAME (default: savedata-pristine)
   mac_bench.py send <command...>                    send one command to a running serve, wait for its reply
   mac_bench.py run <scenario.txt> [--fps 30|60]     start the game, run a scenario (commands, one per line), stop
 
@@ -29,15 +31,17 @@ PYTHON = ROOT / '.venv-mac' / 'bin' / 'python'
 
 
 class Game:
-    def __init__(self, fps: int, user: Path, timeout: int):
+    def __init__(self, fps: int, user: Path, timeout: int, save: str = 'pristine'):
         WORK.mkdir(parents=True, exist_ok=True)
         self.pad = WORK / 'pad.txt'
         self.shot_request = WORK / 'shot.request'
         self.shots = WORK / 'shots'
         self.shots.mkdir(exist_ok=True)
         self.pad.write_text('', encoding='utf-8')
-        # The same save at every start (a run that plays a level changes it): <work>/savedata-pristine.
-        pristine = WORK / 'savedata-pristine'
+        # The same save at every start (a run that plays a level changes it): <work>/savedata-<save>.
+        pristine = WORK / f'savedata-{save}'
+        if not pristine.is_dir() and save != 'pristine':
+            raise SystemExit(f'no save {pristine}')
         if pristine.is_dir():
             subprocess.run(['rsync', '-a', '--delete', f'{pristine}/', f'{user / "savedata"}/'], check=True)
         self.lines = []
@@ -197,17 +201,18 @@ def options(argv):
     fps = int(argv[argv.index('--fps') + 1]) if '--fps' in argv else 30  # 0: as the launcher
     user = Path(argv[argv.index('--user') + 1]) if '--user' in argv else WORK / 'user'
     timeout = int(argv[argv.index('--timeout') + 1]) if '--timeout' in argv else 0
-    return fps, user, timeout
+    save = argv[argv.index('--save') + 1] if '--save' in argv else 'pristine'
+    return fps, user, timeout, save
 
 
 def serve(argv):
-    fps, user, timeout = options(argv)
+    fps, user, timeout, save = options(argv)
     cmd, reply = WORK / 'cmd', WORK / 'reply'
     for p in (cmd, reply):
         if p.exists():
             p.unlink()
-    game = Game(fps, user, timeout)
-    print(f'serving (fps {fps}, user {user}); commands in {cmd}', flush=True)
+    game = Game(fps, user, timeout, save)
+    print(f'serving (fps {fps}, user {user}, save {save}); commands in {cmd}', flush=True)
     while game.running():
         if cmd.exists():
             text = cmd.read_text(encoding='utf-8').strip()
@@ -241,8 +246,8 @@ def send(argv):
 
 
 def run(argv):
-    fps, user, timeout = options(argv)
-    game = Game(fps, user, timeout)
+    fps, user, timeout, save = options(argv)
+    game = Game(fps, user, timeout, save)
     try:
         for raw in Path(argv[0]).read_text(encoding='utf-8').splitlines():
             line = raw.split('#', 1)[0].strip()
