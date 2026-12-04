@@ -1,0 +1,98 @@
+# High Stakes Heist (after to-hsh, M5 save): through the intro talk and cutscene, the Blink Ball from the
+# Sackpocket (circle), and the first two targets shot (aimed from the pedestal, then from right of it) (they break into pieces: ~1450 -> ~1950 draws).
+hold lx=255
+sleep 3
+press lx=255 cross ms=300
+hold lx=255
+sleep 6
+release
+press cross
+sleep 1.5
+press cross
+sleep 1.5
+press cross
+sleep 1.5
+press cross
+sleep 1.5
+press cross
+sleep 1.5
+press cross
+sleep 1.5
+press cross
+sleep 1.5
+press cross
+sleep 1.5
+press cross
+sleep 1.5
+press cross
+sleep 2
+press cross
+sleep 2
+press cross
+sleep 2
+press cross
+sleep 2
+press cross
+sleep 2
+press cross
+sleep 2
+press cross
+sleep 1.5
+press cross
+sleep 1.5
+press cross
+sleep 1.5
+press circle           # the Sackpocket
+sleep 1.5
+hold lx=255 ly=110     # the Blink Ball
+sleep 0.5
+hold lx=255 ly=110 cross
+sleep 0.3
+release
+sleep 3
+press cross
+sleep 1.5
+press cross
+sleep 1.5
+press cross
+sleep 1.5
+shot hsh-before
+measure 6 hsh-before-targets
+hold rx=115 ry=0
+sleep 0.5
+hold rx=115 ry=0 r1
+sleep 0.3
+release
+sleep 1.5
+hold rx=140 ry=0
+sleep 0.5
+hold rx=140 ry=0 r1
+sleep 0.3
+release
+sleep 1.5
+hold rx=128 ry=0
+sleep 0.5
+hold rx=128 ry=0 r1
+sleep 0.3
+release
+sleep 1.5
+hold rx=60 ry=0
+sleep 0.5
+hold rx=60 ry=0 r1
+sleep 0.3
+release
+sleep 1.5
+hold rx=90 ry=0
+sleep 0.5
+hold rx=90 ry=0 r1
+sleep 0.3
+release
+sleep 1.5
+hold rx=75 ry=0
+sleep 0.5
+hold rx=75 ry=0 r1
+sleep 0.3
+release
+sleep 3
+shot hsh-after
+measure 11 hsh-after-targets

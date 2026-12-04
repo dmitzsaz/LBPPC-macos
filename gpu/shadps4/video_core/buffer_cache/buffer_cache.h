@@ -336,6 +336,8 @@ private:
         u64 offset;
     };
     std::map<VAddr, PoolSnapshot> pool_snapshots;
+    /// lbppc: larger read-only ranges found unchanged this submission (start -> end): read in place.
+    std::map<VAddr, VAddr> pool_clean;
     u64 pool_snapshot_tick{~0ull};
     /// lbppc: a sample of the larger read-only ranges as last taken, to see them change.
     std::unordered_map<VAddr, u64> pool_sums;

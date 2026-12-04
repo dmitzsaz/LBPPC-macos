@@ -31,7 +31,7 @@ namespace {
 struct Target {
     thread_act_t port;
     std::string name;
-    std::unordered_map<uintptr_t, unsigned> self, incl;
+    std::unordered_map<uintptr_t, unsigned> self, incl, wait; // wait: anywhere on the chain while not running
     std::map<std::pair<uintptr_t, uintptr_t>, unsigned> callers; // (leaf, the frame above it)
     unsigned samples = 0, idle = 0;
 };
@@ -141,6 +141,14 @@ void Report(Target& t) {
     for (const auto& [n, name] : top(incl, 40)) {
         std::printf("PROF   incl %5.1f%% %s\n", 100.0 * n / t.samples, name.c_str());
     }
+    std::map<std::string, unsigned> wait;
+    for (const auto& [pc, n] : t.wait) {
+        wait[Name(pc)] += n;
+    }
+    for (const auto& [n, name] : top(wait, 30)) {
+        std::printf("PROF   wait %5.1f%% %s\n", 100.0 * n / t.samples, name.c_str());
+    }
+    t.wait.clear();
     std::fflush(stdout);
     t.self.clear();
     t.incl.clear();
@@ -161,9 +169,9 @@ void Sampler() {
                 continue;
             }
             ++t->samples;
-            if (basic.run_state != TH_STATE_RUNNING) {
+            const bool waiting = basic.run_state != TH_STATE_RUNNING;
+            if (waiting) {
                 ++t->idle;
-                continue;
             }
             if (thread_suspend(t->port) != KERN_SUCCESS) {
                 continue;
@@ -188,6 +196,18 @@ void Sampler() {
             }
             thread_resume(t->port);
             if (!depth) {
+                continue;
+            }
+            if (waiting) { // where it waits: every frame on the chain, once
+                for (int i = 0; i < depth; ++i) {
+                    bool seen = false;
+                    for (int j = 0; j < i && !seen; ++j) {
+                        seen = chain[j] == chain[i];
+                    }
+                    if (!seen) {
+                        ++t->wait[chain[i]];
+                    }
+                }
                 continue;
             }
             ++t->self[chain[0]];

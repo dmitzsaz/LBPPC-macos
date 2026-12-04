@@ -431,6 +431,7 @@ bool BufferCache::TakePoolSnapshot(VAddr device_addr, u32 size,
     // and a staging copy stays valid until its submission has completed.
     if (const u64 tick = scheduler.CurrentTick(); tick != pool_snapshot_tick) {
         pool_snapshots.clear();
+        pool_clean.clear();
         pool_snapshot_tick = tick;
     }
     if (auto it = pool_snapshots.upper_bound(device_addr); it != pool_snapshots.begin()) {
@@ -444,6 +445,18 @@ bool BufferCache::TakePoolSnapshot(VAddr device_addr, u32 size,
     VAddr copy_start = device_addr;
     VAddr copy_end = device_addr + size;
     if (size > AlwaysCopied) {
+        // Found unchanged earlier in this submission: read in place without sampling it again. Many
+        // draws bind the same mesh (an explosion's pieces: hundreds a frame), and the sample reads a
+        // word from every 4 KiB page of it (an M4 under Rosetta: 6% of the GPU thread).
+        static const bool clean_cache = [] { // LBPPC_POOL_CLEAN=0: sample every time (A/B)
+            const char* env = std::getenv("LBPPC_POOL_CLEAN");
+            return !(env && env[0] == '0');
+        }();
+        if (auto it = pool_clean.upper_bound(device_addr); clean_cache && it != pool_clean.begin()) {
+            if (device_addr + size <= std::prev(it)->second) {
+                return false;
+            }
+        }
         u64 backing_offset = 0;
         if (!runtime_memory_backing_offset(device_addr, size, &backing_offset)) {
             return false; // not in one piece: ObtainPoolBuffer copies it anyway
@@ -472,6 +485,10 @@ bool BufferCache::TakePoolSnapshot(VAddr device_addr, u32 size,
         const bool changed = entry->second != sum;
         entry->second = sum;
         if (!taken && !first_time && !written && !changed) {
+            auto [clean, added] = pool_clean.try_emplace(device_addr, device_addr + size);
+            if (!added && clean->second < device_addr + size) {
+                clean->second = device_addr + size;
+            }
             return false;
         }
         // The aligned window around it, so that other parts of the same buffer bound later in

@@ -1,0 +1,26 @@
+# From the start to High Stakes Heist (Manglewood) on the M5 save (--save m5): ends playing the level.
+wait Place:_In_the_Pod 400
+sleep 4
+press cross            # the network error dialog (offline)
+sleep 2
+press square           # Use Pod Computer
+sleep 4
+press cross            # Play
+sleep 4
+press cross            # Adventure
+sleep 7
+press right            # Book One: Manglewood
+sleep 3
+press cross
+sleep 10
+press up               # the level map: up, right, right, left = High Stakes Heist
+sleep 1.5
+press right
+sleep 1.5
+press right
+sleep 1.5
+press left
+sleep 1.5
+press cross
+wait Place:_Playing_High_Stakes_Heist 120
+sleep 8
