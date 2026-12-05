@@ -410,6 +410,7 @@ void Scheduler::SyncRecording() {
 
 void Scheduler::RecorderThread(std::stop_token stoken) {
     Common::SetCurrentThreadName("lbp3:VkRecorder");
+    BbThreads::MakeInteractive(); // lbppc: performance cores on macOS (bbport_threads.h)
     LbppcMacProf::RegisterThisThread("recorder"); // lbppc: LBPPC_MAC_PROF (macOS diagnostics)
     while (true) {
         // Spin briefly before sleeping: the next chunk usually follows within microseconds,

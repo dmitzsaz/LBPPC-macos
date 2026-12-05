@@ -26,6 +26,7 @@
 #include "core/memory.h"
 #include "core/platform.h"
 #include "video_core/amdgpu/liverpool.h"
+#include "bbport_threads.h"
 #include "lbppc_mac_prof.h"
 #include "lbppc_markers.h"
 #include "video_core/buffer_cache/lbppc_drawpos.h"
@@ -144,6 +145,7 @@ bool ComputeReleaseFlush() {
 
 void Liverpool::Process(std::stop_token stoken) {
     Common::SetCurrentThreadName("shadPS4:GpuCommandProcessor");
+    BbThreads::MakeInteractive(); // lbppc: performance cores on macOS (bbport_threads.h)
     LbppcMacProf::RegisterThisThread("GPU command thread"); // lbppc: LBPPC_MAC_PROF (macOS diagnostics)
 #if !defined(_WIN32) && !defined(__APPLE__)
     if (clockid_t clock; pthread_getcpuclockid(pthread_self(), &clock) == 0) {

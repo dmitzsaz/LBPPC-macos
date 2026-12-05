@@ -6,6 +6,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cstdlib>
 #include <thread>
 #ifdef _WIN32
 #include <bit>
@@ -45,6 +46,19 @@ inline unsigned Available() {
 inline void MakeBackground() {
     pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
 }
+
+/// lbppc: a thread every frame waits for (the GPU command thread, the recorder): user-interactive QoS, so macOS
+/// keeps it on the performance cores. At the default class an M5 MacBook's GPU thread took 15-19 us a draw where
+/// an M4 Mac mini's took 4.6 (likely on efficiency cores). LBPPC_THREAD_QOS=0: left as it is.
+inline void MakeInteractive() {
+    static const bool on = [] {
+        const char* env = std::getenv("LBPPC_THREAD_QOS");
+        return !(env && env[0] == '0');
+    }();
+    if (on) {
+        pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+    }
+}
 #else
 
 /// Hardware threads available to the process.
@@ -64,6 +78,11 @@ inline void MakeBackground() {
         setpriority(PRIO_PROCESS, static_cast<id_t>(gettid()), 19);
     }
 }
+#endif
+
+#ifndef __APPLE__
+/// lbppc: see the macOS version (nothing to do elsewhere).
+inline void MakeInteractive() {}
 #endif
 
 } // namespace BbThreads
