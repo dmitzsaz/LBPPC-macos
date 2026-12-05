@@ -29,9 +29,11 @@ const bool extra_skip = [] {
 const bool enabled = (skip_file && *skip_file) || pass_stats || extra_skip;
 std::atomic<bool> extra_pass{false}; // set by the game's thread (lbp3gpu_extra_pass)
 bool extra_frame = false;            // GPU command thread
-// LBP3's volume lighting, drawn again for every frame of the same simulation step.
+// LBP3's volume lighting, drawn again for every frame of the same simulation step; the rain wetness map, a
+// simulation step of its own (2048x2048, drawn and dried again by every frame: an M4 2.5 ms of 13.7 a present at
+// High Stakes Heist's start, and dried twice as fast at 60).
 constexpr std::string_view ExtraFrameSkips[] = {"ToneMapSpriteLights", "RenderSpriteLights", "DynamicAO",
-                                                "UpdateWindVolume"};
+                                                "UpdateWindVolume", "DrawDynamicWetness", "DryOutDynamicWetness"};
 
 struct Scope {
     std::string name;
